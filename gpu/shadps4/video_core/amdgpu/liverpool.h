@@ -95,6 +95,9 @@ struct Liverpool {
 public:
     explicit Liverpool();
     ~Liverpool();
+    // Call only after all command/flip/copy producers are quiescent and GPU
+    // submissions and deferred signals are retired. Keeps the object alive.
+    void StopCommandProcessor();
 
     void SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb);
     void SubmitAsc(u32 gnm_vqid, std::span<const u32> acb);

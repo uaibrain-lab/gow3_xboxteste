@@ -114,7 +114,26 @@ void VideoOutDriver::SwapThread(std::stop_token token) {
     }
 }
 
-VideoOutDriver::~VideoOutDriver() = default;
+VideoOutDriver::~VideoOutDriver() {
+    // Join while all queues and port state are still alive. Member destruction
+    // alone destroys requests before present_thread and is not sufficient.
+    StopPresentation();
+}
+
+void VideoOutDriver::StopPresentation() {
+    if (present_thread.joinable()) {
+        present_thread.request_stop();
+        request_cv.notify_all();
+        present_thread.join();
+    }
+    // No more producer on the vblank thread; drain the queued presenter work
+    // before its captured references or the frame pool are destroyed.
+    if (swap_thread.joinable()) {
+        swap_thread.request_stop();
+        swap_cv.notify_all();
+        swap_thread.join();
+    }
+}
 
 int VideoOutDriver::Open(const ServiceThreadParams* params) {
     if (main_port.is_open) {
@@ -799,10 +818,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             {
                 std::unique_lock lk{mutex};
                 if (!request_cv.wait_until(lk, tick_deadline,
-                                           [&] { return !requests.empty(); })) {
+                                           [&] { return token.stop_requested() || !requests.empty(); })) {
                     break; // next vblank
                 }
             }
+            if (token.stop_requested()) break;
             if (std::chrono::steady_clock::now() < next_flip) {
                 if (next_flip >= tick_deadline) {
                     break;

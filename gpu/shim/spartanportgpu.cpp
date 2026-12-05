@@ -31,6 +31,12 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/movie_bars.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#ifdef GOW3_UWP
+#include "video_core/amdgpu/liverpool.h"
+#include "video_core/renderer_vulkan/vk_presenter.h"
+extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
+extern std::unique_ptr<Vulkan::Presenter> presenter;
+#endif
 
 extern "C" {
 // runtime_memory.c
@@ -55,7 +61,13 @@ Frontend::WindowSDL* g_window = nullptr;
 
 namespace Libraries::GnmDriver { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
 namespace Libraries::AvPlayer { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
-namespace Libraries::VideoOut { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+namespace Libraries::VideoOut {
+void RegisterLib(Core::Loader::SymbolsResolver* sym);
+#ifdef GOW3_UWP
+void StopPresentationForHost();
+void ReleaseVideoOutForHost();
+#endif
+}
 namespace Libraries::Kernel { void RegisterEventQueue(Core::Loader::SymbolsResolver* sym); }
 
 namespace {
@@ -307,8 +319,18 @@ extern "C" int spartanportgpu_stop_window_pump(void) {
 }
 // Call only after guest/overlay callers, GPU and presenter no longer use
 // g_window. WindowSDL's UWP destructor does not destroy the host CoreWindow.
+// Only after guest/HLE command producers and deferred GPU/copy work have
+// quiesced. Do not call this to force an active guest to stop.
+extern "C" int spartanportgpu_stop_graphics_workers(void) {
+    if (!g_embedded_window) return 0;
+    if (liverpool && (!liverpool->IsGpuIdle() || liverpool->PendingCommands())) return 0;
+    Libraries::VideoOut::StopPresentationForHost();
+    if (liverpool && (!liverpool->IsGpuIdle() || liverpool->PendingCommands())) return 0;
+    if (liverpool) liverpool->StopCommandProcessor();
+    return 1;
+}
 extern "C" int spartanportgpu_release_window_wrapper(void) {
-    if (!g_embedded_window || g_window_thread.joinable()) return 0;
+    if (!g_embedded_window || g_window_thread.joinable() || presenter || liverpool) return 0;
     std::scoped_lock lock{g_window_mutex};
     delete g_window;
     g_window=nullptr;

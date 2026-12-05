@@ -478,6 +478,16 @@ s32 PS4_SYSV_ABI sceVideoOutSetWindowModeMargins(s32 handle, s32 top, s32 bottom
     return ORBIS_OK;
 }
 
+#ifdef GOW3_UWP
+// Keep the port alive until the GPU command processor is no longer using it.
+void StopPresentationForHost() {
+    if (driver) driver->StopPresentation();
+}
+void ReleaseVideoOutForHost() {
+    driver.reset();
+}
+#endif
+
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     driver = std::make_unique<VideoOutDriver>(EmulatorSettings.GetInternalScreenWidth(),
                                               EmulatorSettings.GetInternalScreenHeight());

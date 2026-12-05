@@ -178,8 +178,24 @@ Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkers
 }
 
 Liverpool::~Liverpool() {
-    process_thread.request_stop();
-    process_thread.join();
+    StopCommandProcessor();
+}
+
+void Liverpool::StopCommandProcessor() {
+    if (process_thread.joinable()) {
+        process_thread.request_stop();
+        submit_cv.notify_all();
+        process_thread.join();
+    }
+#if defined(__linux__) || defined(_WIN32)
+    // The caller must have retired copy work before stopping the processor.
+    // No callbacks may retain this object beyond its lifetime.
+    if (g_liverpool == this) {
+        SpartanCopy::SetDeferredPoster(nullptr);
+        SpartanCopy::SetGpuSideCheck(nullptr);
+        g_liverpool = nullptr;
+    }
+#endif
 }
 
 void Liverpool::ProcessCommands() {

@@ -81,6 +81,9 @@ class VideoOutDriver {
 public:
     VideoOutDriver(u32 width, u32 height);
     ~VideoOutDriver();
+    // Coordinator only, after guest and GPU flip producers have quiesced.
+    // Stops presentation while the port and frame pool still exist.
+    void StopPresentation();
 
     int Open(const ServiceThreadParams* params);
     void Close(s32 handle);
