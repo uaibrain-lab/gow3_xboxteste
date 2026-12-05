@@ -187,6 +187,10 @@ std::thread g_window_thread;
 std::mutex g_window_mutex;
 std::condition_variable g_window_cv;
 bool g_window_ready;
+#ifdef GOW3_UWP
+bool g_embedded_window;
+std::atomic<bool> g_window_stop{false};
+#endif
 } // namespace
 
 u32 SpartanDisplayRefreshHz() {
@@ -237,7 +241,13 @@ extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
     // The window carries the project name; the dump's own title stays in ElfInfo (above).
     const std::string title = "SpartanPort";
     const s32 width = config->width, height = config->height;
+#ifdef GOW3_UWP
+    g_window_stop.store(false,std::memory_order_release);
+    const bool embedded=g_embedded_window;
+    g_window_thread = std::thread([title, width, height, embedded] {
+#else
     g_window_thread = std::thread([title, width, height] {
+#endif
         Common::SetCurrentThreadName("spartanport:window");
         auto* window = new Frontend::WindowSDL(width, height, title.c_str());
         {
@@ -246,15 +256,26 @@ extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
             g_window_ready = true;
         }
         g_window_cv.notify_all();
+#ifdef GOW3_UWP
+        while ((!embedded || !g_window_stop.load(std::memory_order_acquire)) && window->PollEvents()) {
+#else
         while (window->PollEvents()) {
+#endif
             SDL_Delay(2);
         }
+#ifdef GOW3_UWP
+        if (embedded) return; // Host owns CoreWindow and the session coordinator.
+#endif
         LOG_INFO(Frontend, "Window closed by user");
         runtime_report();
         std::fflush(stdout);
         std::_Exit(0);
     });
+#ifdef GOW3_UWP
+    if (!embedded) g_window_thread.detach();
+#else
     g_window_thread.detach();
+#endif
     {
         std::unique_lock lock{g_window_mutex};
         g_window_cv.wait(lock, [] { return g_window_ready; });
@@ -266,6 +287,35 @@ extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
     return 0;
 }
 
+#ifdef GOW3_UWP
+// Coordinator only; set before initialization and never while a guest runs.
+// The standalone path retains its original process/window lifecycle.
+extern "C" int spartanportgpu_enable_embedded_window(void) {
+    std::scoped_lock lock{g_window_mutex};
+    if (g_window_ready || g_window_thread.joinable()) return 0;
+    g_embedded_window=true;
+    return 1;
+}
+extern "C" int spartanportgpu_stop_window_pump(void) {
+    if (!g_embedded_window) return 0;
+    if (g_window_thread.joinable()) {
+        if (g_window_thread.get_id()==std::this_thread::get_id()) return 0;
+        g_window_stop.store(true,std::memory_order_release);
+        g_window_thread.join();
+    }
+    return 1;
+}
+// Call only after guest/overlay callers, GPU and presenter no longer use
+// g_window. WindowSDL's UWP destructor does not destroy the host CoreWindow.
+extern "C" int spartanportgpu_release_window_wrapper(void) {
+    if (!g_embedded_window || g_window_thread.joinable()) return 0;
+    std::scoped_lock lock{g_window_mutex};
+    delete g_window;
+    g_window=nullptr;
+    g_window_ready=false;
+    return 1;
+}
+#endif
 namespace Libraries::Kernel { void StartKernelService(); }
 extern "C" void spartanportgpu_register_kernel(void) {
     Libraries::Kernel::StartKernelService();
@@ -328,11 +378,29 @@ static void KernelServiceThread(std::stop_token stoken) {
 void StartKernelService() {
     service_thread = std::jthread{KernelServiceThread};
 }
+#ifdef GOW3_UWP
+// Stop after all event-queue/timer producers are quiescent. io_context.stop
+// wakes run() even if a future timer is pending. Pending handler objects
+// still need their own cancellation/release before context reuse.
+int StopKernelService() {
+    if (!service_thread.joinable()) return 1;
+    if (service_thread.get_id()==std::this_thread::get_id()) return 0;
+    service_thread.request_stop();
+    io_context.stop();
+    cv_asio_req.notify_all();
+    service_thread.join();
+    asio_requests=0;
+    return 1;
+}
+#endif
 
 int* PS4_SYSV_ABI __Error() {
     return runtime_errno();
 }
 } // namespace Libraries::Kernel
+#ifdef GOW3_UWP
+extern "C" int spartanportgpu_stop_kernel_service(void) { return Libraries::Kernel::StopKernelService(); }
+#endif
 
 // RenderDoc capture hooks: not used by the port. Screenshots (F12) are taken by the presenter:
 // the game's frame without the overlay.

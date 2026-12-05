@@ -35,6 +35,8 @@ int runtime_memory_reset_toggle_watcher(void);
 int runtime_memory_handle_commit_fault(uintptr_t address,int access);
 int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest_code);
 void runtime_memory_start_paging(void);
+/* Zero on successful pager join. Does not release swap/mappings. */
+int runtime_memory_stop_paging(void);
 uint64_t runtime_memory_page_out(uint64_t bytes);
 int runtime_memory_selftest(void);
 #endif

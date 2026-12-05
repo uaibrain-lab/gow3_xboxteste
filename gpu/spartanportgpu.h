@@ -18,6 +18,15 @@ typedef struct {
 void spartanportgpu_register_kernel(void);
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int spartanportgpu_init(const SpartanGpuConfig *config);
+#ifdef GOW3_UWP
+/* Coordinator only: enable before init, stop pump, release wrapper only
+ * after the presenter and all guest/overlay users are gone. */
+int spartanportgpu_enable_embedded_window(void);
+int spartanportgpu_stop_window_pump(void);
+int spartanportgpu_release_window_wrapper(void);
+/* Timer producers must be quiescent; does not clear pending handlers. */
+int spartanportgpu_stop_kernel_service(void);
+#endif
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */
 uintptr_t spartanportgpu_resolve(const char *scoped_nid);
 /* Called first by the loader's SIGSEGV handler: 1 when a GPU page-tracking fault was handled. */

@@ -7,6 +7,7 @@
 extern uint64_t gow3_uwp_app_memory_usage(void);
 extern uint64_t gow3_uwp_app_memory_limit(void);
 extern void gow3_uwp_pager_thread_init(void);
+extern void gow3_uwp_pager_thread_uninit(void);
 static HANDLE uwp_swap_file=INVALID_HANDLE_VALUE,uwp_swap_section;
 static unsigned char *uwp_swap_alias,*uwp_swap_frames;
 static uint64_t uwp_swap_frame_count;
@@ -16,6 +17,9 @@ static uint64_t uwp_swap_hash_checks,uwp_swap_hash_errors,uwp_swap_view_eviction
 static uint64_t uwp_swap_view_limit=UINT64_C(64)*1024*1024/PAGE;
 static size_t uwp_swap_cursor,uwp_swap_view_cursor;
 static int uwp_swap_disabled,uwp_swap_started;
+static pthread_mutex_t uwp_pager_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_t uwp_pager_thread;
+static int uwp_pager_stop,uwp_pager_closed;
 static uint64_t uwp_swap_page_out_locked(uint64_t bytes,UwpPage *exclude,int include_views);
 
 static uint64_t uwp_swap_hash(const void *data) {
@@ -254,7 +258,7 @@ static void *uwp_pager(void *unused) {
     gow3_uwp_pager_thread_init();
     uint64_t reported=0;
     int draining=0;
-    for(;;) {
+    while(!__atomic_load_n(&uwp_pager_stop,__ATOMIC_ACQUIRE)) {
         uint64_t limit=gow3_uwp_app_memory_limit(),used=gow3_uwp_app_memory_usage();
         uint64_t out=0;
         if(limit>(UINT64_C(1024)<<20)) {
@@ -271,16 +275,37 @@ static void *uwp_pager(void *unused) {
         }
         Sleep(out ? 1 : 50);
     }
+    gow3_uwp_pager_thread_uninit();
     return NULL;
 }
 void runtime_memory_start_paging(void) {
-    if(uwp_swap_started) return;
+    pthread_mutex_lock(&uwp_pager_lock);
+    if(uwp_swap_started||uwp_pager_closed) { pthread_mutex_unlock(&uwp_pager_lock); return; }
     const char *enabled=getenv("SPARTAN_UWP_SWAP");
-    if(enabled && *enabled=='0') { uwp_swap_disabled=1; puts("UWP swap: disabled by private setting"); return; }
+    if(enabled && *enabled=='0') { uwp_swap_disabled=1; puts("UWP swap: disabled by private setting"); pthread_mutex_unlock(&uwp_pager_lock); return; }
     runtime_memory_reserve();
-    if(!uwp_swap_open()) { puts("UWP swap: pager could not start"); return; }
-    pthread_t thread;
-    if(pthread_create(&thread,NULL,uwp_pager,NULL)) uwp_fail("pager thread",0);
-    pthread_detach(thread); uwp_swap_started=1;
+    if(!uwp_swap_open()) { puts("UWP swap: pager could not start"); pthread_mutex_unlock(&uwp_pager_lock); return; }
+    __atomic_store_n(&uwp_pager_stop,0,__ATOMIC_RELEASE);
+    if(pthread_create(&uwp_pager_thread,NULL,uwp_pager,NULL)) {
+        puts("UWP swap: pager thread could not start");
+        pthread_mutex_unlock(&uwp_pager_lock); return;
+    }
+    uwp_swap_started=1;
+    pthread_mutex_unlock(&uwp_pager_lock);
     printf("UWP swap: pager active, app budget=%" PRIu64 " MiB, pressure headroom=384 MiB\n",gow3_uwp_app_memory_limit()>>20);
+}
+
+/* Stop admission and join before freeing any page table, view, or swap handle.
+ * This deliberately does not free mappings or allow a new session yet. */
+int runtime_memory_stop_paging(void) {
+    pthread_mutex_lock(&uwp_pager_lock);
+    uwp_pager_closed=1;
+    __atomic_store_n(&uwp_pager_stop,1,__ATOMIC_RELEASE);
+    int error=0;
+    if(uwp_swap_started) {
+        error=pthread_join(uwp_pager_thread,NULL);
+        if(!error) uwp_swap_started=0;
+    }
+    pthread_mutex_unlock(&uwp_pager_lock);
+    return error;
 }

@@ -107,6 +107,9 @@ static void memory_report() {
 extern "C" void gow3_uwp_pager_thread_init() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 }
+extern "C" void gow3_uwp_pager_thread_uninit() {
+    winrt::uninit_apartment();
+}
 extern "C" uint64_t gow3_uwp_app_memory_usage() {
     return winrt::Windows::System::MemoryManager::AppMemoryUsage();
 }
