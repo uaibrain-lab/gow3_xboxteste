@@ -37,6 +37,11 @@ int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest
 void runtime_memory_start_paging(void);
 /* Zero on successful pager join. Does not release swap/mappings. */
 int runtime_memory_stop_paging(void);
+/* Coordinator only after every guest, renderer and callback producer stops.
+ * Returns 1 on success. Failure in guest-window release is terminal for
+ * this runtime instance. Does not release loader image or TLS. */
+int runtime_memory_clear_gpu_hooks_quiescent(void);
+int runtime_memory_release_guest_windows_quiescent(void);
 uint64_t runtime_memory_page_out(uint64_t bytes);
 int runtime_memory_selftest(void);
 #endif

@@ -354,3 +354,81 @@ static void uwp_memory_report(void) {
     uwp_swap_report();
     printf("UWP memory: commit faults=%" PRIu64 ", promoted alias pages=%" PRIu64 ", snapshots=%" PRIu64 ", restored=%" PRIu64 ", virtual pages=%zu\n",uwp_faults,uwp_aliases,uwp_snapshots,uwp_moves,uwp_count);
 }
+
+/* Terminal cleanup of the UWP guest windows, after the guest, renderer,
+ * callback producers and pager have all stopped. Unlike host_unmap, this
+ * discards snapshots and swap contents; these are not persistent saves.
+ * On error retain bookkeeping and refuse retry/re-entry: the host must
+ * not reuse a partially dismantled runtime. */
+static int uwp_release_windows(void) {
+    static int attempted;
+    if(attempted) return 0;
+    attempted=1;
+    /* Convert mapped/private replacements back into their own placeholders.
+     * In particular, do not call uwp_detach: it can write swap and terminate
+     * the process on failure. */
+    for(size_t i=0;i<uwp_count;++i) {
+        UwpPage *page=&uwp_pages[i];
+        if(page->kind==2) {
+            if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)page->address,MEM_PRESERVE_PLACEHOLDER)) return 0;
+        } else if(page->kind==3||page->kind==4) {
+            for(unsigned sub=0;sub<4;++sub) if(page->view_mask&(1u<<sub)) {
+                if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)(page->address+sub*4096),MEM_PRESERVE_PLACEHOLDER)) return 0;
+                page->view_mask&=~(1u<<sub);
+            }
+        } else if(page->placed) {
+            if(!VirtualFree((void *)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) return 0;
+            page->placed=0;
+        }
+        page->mapped=page->kind=page->committed=0;
+    }
+    /* Reservations include both large untouched runs and individually split
+     * 4 KiB placeholders. Release each actual allocation exactly once.
+     * Refuse to touch a region outside the recorded guest page table. */
+    uintptr_t released_until=0;
+    for(size_t i=0;i<uwp_count;++i) {
+        for(unsigned sub=0;sub<4;++sub) {
+            uintptr_t at=uwp_pages[i].address+sub*4096;
+            if(at<released_until) continue;
+            MEMORY_BASIC_INFORMATION info;
+            if(!VirtualQuery((void *)at,&info,sizeof(info)) ||
+               info.State!=MEM_RESERVE || (uintptr_t)info.BaseAddress!=at ||
+               (uintptr_t)info.AllocationBase!=at || !info.RegionSize ||
+               info.RegionSize>USER_MAX-at || info.RegionSize%4096) return 0;
+            uintptr_t end=at+info.RegionSize;
+            /* Require every covered 16 KiB page to be recorded and contiguous. */
+            size_t j=i;
+            for(uintptr_t check=at&~(uintptr_t)(PAGE-1);check<end;check+=PAGE,++j)
+                if(j>=uwp_count||uwp_pages[j].address!=check) return 0;
+            if(!VirtualFree((void *)at,0,MEM_RELEASE)) return 0;
+            released_until=end;
+        }
+    }
+    if(uwp_physical) for(uint64_t i=0;i<(POOL_SIZE+FLEX_SPAN)/PAGE;++i) {
+        UwpPhysical *physical=&uwp_physical[i];
+        free(physical->saved);
+        physical->saved=NULL;
+        if(physical->section) {
+            if(!CloseHandle(physical->section)) return 0;
+            physical->section=NULL;
+        }
+    }
+    if(uwp_swap_alias) {
+        if(!UnmapViewOfFile(uwp_swap_alias)) return 0;
+        uwp_swap_alias=NULL;
+    }
+    if(uwp_swap_section) {
+        if(!CloseHandle(uwp_swap_section)) return 0;
+        uwp_swap_section=NULL;
+    }
+    if(uwp_swap_file!=INVALID_HANDLE_VALUE) {
+        if(!CloseHandle(uwp_swap_file)) return 0;
+        uwp_swap_file=INVALID_HANDLE_VALUE;
+    }
+    free(uwp_swap_frames); uwp_swap_frames=NULL;
+    free(uwp_physical); uwp_physical=NULL;
+    free(uwp_pages); uwp_pages=NULL;
+    uwp_count=uwp_capacity=0;
+    uwp_swap_frame_count=uwp_swap_disk_pages=uwp_swap_views=0;
+    return 1;
+}

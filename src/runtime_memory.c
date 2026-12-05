@@ -857,6 +857,44 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
     write_unlock();
     flush_hooks();
 }
+#ifdef GOW3_UWP
+/* External precondition: all callers that can queue or execute GPU hooks
+ * have quiesced, including an in-flight flush_hooks outside the table lock.
+ * Only detach after the renderer has finished using the memory interface. */
+int runtime_memory_clear_gpu_hooks_quiescent(void) {
+    write_lock();
+    int ok=!pending_count;
+    if(ok) hook_map=hook_unmap=hook_invalidate=NULL;
+    write_unlock();
+    return ok;
+}
+
+/* The pager must be joined; all guest/HLE/GPU users must already be stopped.
+ * Releases the runtime's guest-window pool only, not loader image, low-map
+ * allocations, exception handlers, guest TLS or other process globals. */
+int runtime_memory_release_guest_windows_quiescent(void) {
+    pthread_mutex_lock(&uwp_pager_lock);
+    if(!uwp_pager_closed||uwp_swap_started) {
+        pthread_mutex_unlock(&uwp_pager_lock);
+        return 0;
+    }
+    write_lock();
+    AcquireSRWLockExclusive(&uwp_commit_lock);
+    int ok=!hook_map&&!hook_unmap&&!hook_invalidate&&!pending_count;
+    if(ok) ok=uwp_release_windows();
+    if(ok) {
+        free(vmas); vmas=NULL;
+        vma_count=vma_capacity=0;
+        memset(blocks,0,sizeof(blocks));
+        memset(flex_bitmap,0,sizeof(flex_bitmap));
+        live_bytes=flexible_bytes=0;
+    }
+    ReleaseSRWLockExclusive(&uwp_commit_lock);
+    write_unlock();
+    pthread_mutex_unlock(&uwp_pager_lock);
+    return ok;
+}
+#endif
 /* Writes through the backing view; 0 when part of the range has no backing. */
 int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
     read_lock();
