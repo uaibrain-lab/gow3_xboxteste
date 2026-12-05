@@ -29,6 +29,7 @@ extern "C" void gow3_uwp_choose_game_folder(char* message, size_t size);
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/texture_cache/image.h"
 
 #include <miniz.h>
@@ -476,7 +477,11 @@ bool Presenter::ReleaseHostSurface() {
         draw_scheduler.Finish();
         present_scheduler.Finish();
         flip_scheduler.Finish();
+        if(!draw_scheduler.RetireHostCallbacks() ||
+           !present_scheduler.RetireHostCallbacks() ||
+           !flip_scheduler.RetireHostCallbacks()) return false;
         if(!swapchain.ReleaseHostSurface()) return false;
+        GpuProfiler::Shutdown();
         host_surface_released=true;
         return true;
     } catch(...) { return false; }

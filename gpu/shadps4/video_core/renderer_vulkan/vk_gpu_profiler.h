@@ -28,6 +28,10 @@ public:
         return instance_ptr;
     }
     static void Init(const Instance& instance, Scheduler& scheduler);
+#ifdef GOW3_UWP
+    // After all profiler callers, scheduler callbacks and GPU work retire.
+    static void Shutdown() noexcept;
+#endif
 
     /// Starts a segment labelled `key`; `describe` names it the first time the key is seen.
     template <typename Describe>

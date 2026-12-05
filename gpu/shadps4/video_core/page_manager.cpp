@@ -70,6 +70,7 @@ struct PageManager::Impl {
     virtual void Protect(VAddr address, size_t size, Core::MemoryPermission perms) = 0;
 
     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
+        if (!rasterizer) return false;
         const auto addr = reinterpret_cast<VAddr>(fault_address);
         // spartanport: the draw recording thread handles its faults inline too (vk_draw_pipe.h).
         const auto is_gpu_thread = rasterizer->IsGpuSideThread();
@@ -419,6 +420,16 @@ struct SignalImpl : public PageManager::Impl {
         constexpr auto priority = std::numeric_limits<u32>::min();
         Core::Signals::Instance()->RegisterAccessViolationHandler(GuestFaultSignalHandler,
                                                                   priority);
+    }
+
+    ~SignalImpl() override {
+#ifdef GOW3_UWP
+        // The session coordinator must have stopped all fault dispatchers
+        // before destroying the renderer. Never retain a dead rasterizer.
+        Core::Signals::Instance()->UnregisterAccessViolationHandler(
+            GuestFaultSignalHandler, std::numeric_limits<u32>::min());
+        rasterizer=nullptr;
+#endif
     }
 
     void Protect(VAddr address, size_t size, Core::MemoryPermission perms) override {

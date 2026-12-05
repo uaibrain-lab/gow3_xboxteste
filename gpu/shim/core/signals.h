@@ -17,6 +17,13 @@ public:
     void RegisterAccessViolationHandler(const AccessViolationHandler& handler, u32 priority) {
         access_violation_handlers.emplace(handler, priority);
     }
+    // Like registration, removal requires all dispatchers to be quiescent.
+    // Remove only the matching handler, not unrelated registry entries.
+    void UnregisterAccessViolationHandler(const AccessViolationHandler& handler, u32 priority) {
+        auto it=access_violation_handlers.find({handler, priority});
+        if (it!=access_violation_handlers.end() && it->handler==handler)
+            access_violation_handlers.erase(it);
+    }
     void RegisterIllegalInstructionHandler(const IllegalInstructionHandler& handler, u32 priority) {
         illegal_instruction_handlers.emplace(handler, priority);
     }

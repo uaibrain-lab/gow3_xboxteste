@@ -46,6 +46,13 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
 }
 
 Scheduler::~Scheduler() {
+    // Explicitly join before destroying any member a callback can inspect.
+    // The embedded path retires callbacks before reaching the destructor.
+    if (priority_pending_ops_thread.joinable()) {
+        priority_pending_ops_thread.request_stop();
+        priority_pending_ops_cv.notify_all();
+        priority_pending_ops_thread.join();
+    }
     if (recorder_thread.joinable()) {
         SyncRecording();
         recorder_thread.request_stop();
@@ -450,6 +457,28 @@ void Scheduler::PopPendingOperations() {
     }
 }
 
+#ifdef GOW3_UWP
+bool Scheduler::RetireHostCallbacks() {
+    // Finish() has submitted and waited for the last recording. Refresh the
+    // timeline unconditionally instead of relying on the per-draw poll limit.
+    work_semaphore.Refresh();
+    {
+        std::unique_lock lk(priority_pending_ops_mutex);
+        if (!priority_pending_ops_cv.wait_for(lk, std::chrono::seconds(5), [this] {
+                return priority_pending_ops.empty() && !priority_callback_active;
+            })) return false;
+    }
+    PopPendingOperations();
+    {
+        std::unique_lock lk(pending_ops_mutex);
+        if (!pending_ops.empty()) return false;
+    }
+    // A retired normal callback may have queued a priority operation.
+    std::unique_lock lk(priority_pending_ops_mutex);
+    return priority_pending_ops.empty() && !priority_callback_active;
+}
+#endif
+
 void Scheduler::AllocateWorkerCommandBuffers() {
     const vk::CommandBufferBeginInfo begin_info = {
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
@@ -553,14 +582,17 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
 
             op = std::move(priority_pending_ops.front());
             priority_pending_ops.pop();
+            priority_callback_active=true;
         }
 
         work_semaphore.Wait(op.gpu_tick);
-        if (stoken.stop_requested()) {
-            break;
+        if (!stoken.stop_requested()) op.callback();
+        {
+            std::scoped_lock lk(priority_pending_ops_mutex);
+            priority_callback_active=false;
         }
-
-        op.callback();
+        priority_pending_ops_cv.notify_all();
+        if (stoken.stop_requested()) break;
     }
 }
 

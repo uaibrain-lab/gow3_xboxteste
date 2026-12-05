@@ -17,6 +17,14 @@ void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
     instance_ptr = new GpuProfiler(instance, scheduler);
 }
 
+#ifdef GOW3_UWP
+void GpuProfiler::Shutdown() noexcept {
+    auto* old=instance_ptr;
+    instance_ptr=nullptr;
+    delete old;
+}
+#endif
+
 GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
     : device{instance.GetDevice()}, scheduler{scheduler_} {
     const vk::QueryPoolCreateInfo info = {

@@ -710,6 +710,11 @@ public:
 
     /// Attempts to execute operations whose tick the GPU has caught up with.
     void PopPendingOperations();
+#ifdef GOW3_UWP
+    // Coordinator only: all submission/callback producers must be quiescent.
+    // Call after Finish(), while all captured resources still exist.
+    bool RetireHostCallbacks();
+#endif
 
     /// Starts a new rendering scope with provided state.
     void BeginRendering(const RenderState& new_state);
@@ -941,6 +946,7 @@ private:
     std::queue<PendingOp> priority_pending_ops;
     std::mutex priority_pending_ops_mutex;
     std::condition_variable_any priority_pending_ops_cv;
+    bool priority_callback_active=false; // protected by priority_pending_ops_mutex
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
