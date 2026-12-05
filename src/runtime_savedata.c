@@ -69,6 +69,26 @@ static struct { int used; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
+#ifdef GOW3_UWP
+static int save_io_failed; /* sticky until a new, fully released session */
+#endif
+
+/* Metadata and SaveDataMemory use CRT streams rather than guest descriptors.
+ * Their buffered writes must also reach the host file before success. */
+static int finish_write(FILE *f,int ok) {
+    if (!f) ok=0;
+    else {
+        if (fflush(f)) ok=0;
+#ifdef GOW3_UWP
+        if (fsync(fileno(f))) ok=0;
+#endif
+        if (fclose(f)) ok=0;
+    }
+#ifdef GOW3_UWP
+    if (!ok) __atomic_store_n(&save_io_failed,1,__ATOMIC_RELEASE);
+#endif
+    return ok;
+}
 
 void runtime_savedata_configure(const char *title) {
     if (title && *title) snprintf(title_id,sizeof(title_id),"%s",title);
@@ -89,10 +109,11 @@ static int valid_name(const char *name, size_t max) {
     for (size_t i=0;i<n;++i) if (name[i]=='/' || name[i]=='\\' || (name[i]=='.' && (i==0 || name[i-1]=='.'))) return 0;
     return 1;
 }
-static void write_param(const char *meta, const Param *p) {
+static int write_param(const char *meta, const Param *p) {
     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
     FILE *f=fopen(path,"wb");
-    if (f) { Param copy=*p; copy.mtime=time(NULL); fwrite(&copy,sizeof(copy),1,f); fclose(f); }
+    Param copy=*p; copy.mtime=time(NULL);
+    return finish_write(f,f&&fwrite(&copy,sizeof(copy),1,f)==1);
 }
 static int read_param(const char *meta, Param *p) {
     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
@@ -154,7 +175,10 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     }
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
     if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
-    if (!exists) { Param empty={0}; write_param(meta,&empty); }
+    if (!exists) {
+        Param empty={0};
+        if (!write_param(meta,&empty)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
+    }
     slots[slot].used=1;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
@@ -163,7 +187,12 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     snprintf(point,sizeof(point),"/savedata%d",slot&15);
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
-    runtime_file_mount(result->point.data,host);
+    if (runtime_file_mount(result->point.data,host)) {
+        slots[slot].used=0;
+        memset(result,0,sizeof(*result));
+        pthread_mutex_unlock(&lock);
+        return ERR_INTERNAL;
+    }
     ++mounts_done;
     pthread_mutex_unlock(&lock);
     printf("Runtime: save data '%s' mounted at %s (%s%s)\n",dir->data,result->point.data,
@@ -206,9 +235,9 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const 
     case 4: if (size<4) goto bad; memcpy(&p.user_param,buffer,4); break;
     default: goto bad;
     }
-    write_param(slots[slot].meta,&p);
+    int ok=write_param(slots[slot].meta,&p);
     pthread_mutex_unlock(&lock);
-    return 0;
+    return ok ? 0 : ERR_INTERNAL;
 bad:
     pthread_mutex_unlock(&lock);
     return ERR_PARAMETER;
@@ -222,8 +251,7 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     if (slot>=0) {
         char path[700]; snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
         FILE *f=fopen(path,"wb");
-        r=f && fwrite(icon->buffer,1,icon->data_size,f)==icon->data_size ? 0 : ERR_INTERNAL;
-        if (f) fclose(f);
+        r=finish_write(f,f&&fwrite(icon->buffer,1,icon->data_size,f)==icon->data_size) ? 0 : ERR_INTERNAL;
     }
     pthread_mutex_unlock(&lock);
     return r;
@@ -304,11 +332,18 @@ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param)
     if (f) {
         fseek(f,0,SEEK_END);
         if ((uint64_t)ftell(f)<size && ftruncate(fileno(f),(off_t)size)) goto done;
-        memory_size=size; r=0;
+        r=0;
     done:
-        fclose(f);
+        if (!finish_write(f,!r)) r=ERR_INTERNAL;
     }
-    if (!r && param) write_param(dir,param);
+    if (!r && param && !write_param(dir,param)) r=ERR_INTERNAL;
+    if (!r) memory_size=size;
+    else {
+        memory_size=0;
+#ifdef GOW3_UWP
+        __atomic_store_n(&save_io_failed,1,__ATOMIC_RELEASE);
+#endif
+    }
     pthread_mutex_unlock(&lock);
     if (!r) printf("Runtime: save data memory ready (%llu bytes)\n",(unsigned long long)size);
     return r;
@@ -318,18 +353,43 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
     if (!buffer || offset<0) return ERR_PARAMETER;
     pthread_mutex_lock(&lock);
     if (!memory_size) { pthread_mutex_unlock(&lock); return ERR_MEMORY_NOT_READY; }
-    if ((uint64_t)offset+size>memory_size) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
+    if ((uint64_t)offset>memory_size || size>memory_size-(uint64_t)offset) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
     FILE *f=fopen(memory_path,"r+b");
     int32_t r=ERR_INTERNAL;
     if (f && !fseek(f,offset,SEEK_SET) &&
         (write ? fwrite(buffer,1,size,f) : fread(buffer,1,size,f))==size) r=0;
-    if (f) fclose(f);
+    if (write) { if (!finish_write(f,!r)) r=ERR_INTERNAL; }
+    else if (f && fclose(f)) r=ERR_INTERNAL;
     if (!r && write) ++memory_writes;
     pthread_mutex_unlock(&lock);
     return r;
 }
 static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,0); }
 static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,1); }
+
+#ifdef GOW3_UWP
+/* Run after guest/HLE save writers stop and runtime_file_shutdown_quiescent
+ * succeeds. No save directory is removed, truncated, or recreated here. */
+int runtime_savedata_shutdown_quiescent(void) {
+    pthread_mutex_lock(&lock);
+    if (__atomic_load_n(&save_io_failed,__ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    for (int i=0;i<SLOTS;++i) if (slots[i].used) {
+        char point[32];
+        snprintf(point,sizeof(point),"/savedata%d",i);
+        runtime_file_unmount(point);
+    }
+    memset(slots,0,sizeof(slots));
+    memset(memory_path,0,sizeof(memory_path));
+    memory_size=0;
+    initialized=0;
+    snprintf(title_id,sizeof(title_id),"UNKNOWN");
+    pthread_mutex_unlock(&lock);
+    return 1;
+}
+#endif
 
 static const RuntimeExport exports[]={
     {"sceSaveDataInitialize",save_initialize}, {"sceSaveDataInitialize2",save_initialize},

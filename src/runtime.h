@@ -59,6 +59,10 @@ void runtime_thread_drain_status(RuntimeThreadDrainStatus *out);
 int runtime_thread_release_exit_tracking(void);
 /* Only after all audio callers and callback producers have quiesced. */
 int runtime_audio_shutdown_quiescent(void);
+/* File users must be quiescent. Close and flush guest descriptors first,
+ * then clear save mounts. Zero means teardown is not clean. */
+int runtime_file_shutdown_quiescent(void);
+int runtime_savedata_shutdown_quiescent(void);
 #endif
 /* Counts a guest sched_yield (zero_sleep 0) or a zero-length sleep (1) for the report (#209). */
 void runtime_thread_count_yield(int zero_sleep);

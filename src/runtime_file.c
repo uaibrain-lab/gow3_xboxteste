@@ -48,13 +48,17 @@ typedef struct {
 _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
-typedef struct { int used, host; Listing *dir; size_t position; char path[512]; } File;
+typedef struct { int used, host, writable; Listing *dir; size_t position; char path[512]; } File;
 typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
 static uint64_t bytes_read;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+#ifdef GOW3_UWP
+/* A failed durable close cannot be retroactively reported as clean shutdown. */
+static int durable_close_failed;
+#endif
 
 /* Opt-in diagnostics: separate time in the host read from guest-page copying.
  * Totals may overlap across threads; they are not a frame-time decomposition. */
@@ -288,7 +292,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
     if (fd<0) { pthread_mutex_unlock(&lock); if (host>=0) close(host); free_listing(dir); return -EMFILE; }
-    files[fd]=(File){.used=1,.host=host,.dir=dir};
+    files[fd]=(File){.used=1,.host=host,.dir=dir,.writable=(flags&3)!=0};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -311,12 +315,46 @@ static int64_t do_close(int fd) {
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
-    if (f->host>=0) close(f->host);
+    int error=0;
+    if (f->host>=0) {
+#ifdef GOW3_UWP
+        if (f->writable && fsync(f->host)) { error=errno ? errno : EIO; durable_close_failed=1; }
+#endif
+        if (close(f->host) && !error) error=errno ? errno : EIO;
+#ifdef GOW3_UWP
+        if (error && f->writable) durable_close_failed=1;
+#endif
+    }
     free_listing(f->dir);
     *f=(File){0};
     pthread_mutex_unlock(&lock);
-    return 0;
+    return error ? -error : 0;
 }
+#ifdef GOW3_UWP
+/* After all guest and HLE file users have stopped. Do not close host stdio.
+ * Keep failure sticky; the caller must not announce a clean library return. */
+int runtime_file_shutdown_quiescent(void) {
+    pthread_mutex_lock(&lock);
+    for (int fd=3;fd<MAX_FILES;++fd) {
+        File *f=&files[fd];
+        if (!f->used) continue;
+        if (f->host>=0) {
+            if (f->writable && fsync(f->host)) durable_close_failed=1;
+            if (close(f->host)) durable_close_failed=1;
+        }
+        free_listing(f->dir);
+        *f=(File){0};
+    }
+    int ok=!durable_close_failed;
+    if (ok) {
+        memset(mounts,0,sizeof(mounts));
+        mount_count=0;
+        snprintf(user_root,sizeof(user_root),"user");
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+#endif
 static int host_fd(int fd) {
     if (fd>=0 && fd<3) return fd;
     File *f=get(fd);
