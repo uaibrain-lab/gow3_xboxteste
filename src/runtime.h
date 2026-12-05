@@ -27,6 +27,10 @@ uintptr_t runtime_mutex_resolve(const char *name);
 void runtime_mutex_report(void);
 uintptr_t runtime_memory_resolve(const char *name);
 void runtime_memory_report(void);
+/* Host lifecycle: stop/join the diagnostic worker after GPU hook producers
+ * quiesce; reset only before a new fully released runtime session. */
+int runtime_memory_stop_toggle_watcher(void);
+int runtime_memory_reset_toggle_watcher(void);
 #ifdef GOW3_UWP
 int runtime_memory_handle_commit_fault(uintptr_t address,int access);
 int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest_code);

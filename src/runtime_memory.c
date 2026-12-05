@@ -782,8 +782,14 @@ uint64_t runtime_disabled_optimizations;
 /* Speculative readers of guest memory (GPU draw-preparation workers) register a recovery
  * point: a fault on that thread jumps back to it instead of terminating (probe.c). */
 __thread sigjmp_buf *runtime_fault_recover;
+/* The diagnostic worker is owned by the runtime rather than the process.
+ * Its copy of the path must outlive environment changes during host teardown. */
+static pthread_mutex_t toggle_lifecycle_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_t toggle_thread;
+static int toggle_running, toggle_stop, toggle_closed;
+static char *toggle_path;
 static void *toggle_watcher(void *path) {
-    for (unsigned long long last=ULLONG_MAX;;) {
+    for (unsigned long long last=ULLONG_MAX;!__atomic_load_n(&toggle_stop,__ATOMIC_ACQUIRE);) {
         FILE *f=fopen(path,"r");
         unsigned long long value=0;
         if (f) { if (fscanf(f,"%llu",&value)!=1) value=0; fclose(f); }
@@ -800,10 +806,51 @@ static void *toggle_watcher(void *path) {
     }
     return NULL;
 }
+/* Call after the GPU hook registration producers have quiesced. A failed
+ * join leaves admission closed and ownership intact; never free a live path. */
+int runtime_memory_stop_toggle_watcher(void) {
+    pthread_mutex_lock(&toggle_lifecycle_lock);
+    toggle_closed=1;
+    __atomic_store_n(&toggle_stop,1,__ATOMIC_RELEASE);
+    int result=0;
+    if (toggle_running) {
+        result=pthread_join(toggle_thread,NULL);
+        if (!result) {
+            toggle_running=0;
+            free(toggle_path);
+            toggle_path=NULL;
+        }
+    }
+    if (!result) __atomic_store_n(&runtime_disabled_optimizations,0,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&toggle_lifecycle_lock);
+    return result;
+}
+/* Reopen only after the previous session's other runtime resources have
+ * been released. This resets the watcher, not the rest of guest memory. */
+int runtime_memory_reset_toggle_watcher(void) {
+    pthread_mutex_lock(&toggle_lifecycle_lock);
+    int result=toggle_running ? EBUSY : 0;
+    if (!result) {
+        toggle_closed=0;
+        __atomic_store_n(&toggle_stop,0,__ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&toggle_lifecycle_lock);
+    return result;
+}
 void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalidate) {
+    pthread_mutex_lock(&toggle_lifecycle_lock);
     const char *toggles=getenv("SPARTAN_TOGGLE_FILE");
-    static pthread_t watcher;
-    if (toggles && !watcher) pthread_create(&watcher,NULL,toggle_watcher,(void *)toggles);
+    if (toggles && !toggle_running && !toggle_closed) {
+        size_t length=strlen(toggles)+1;
+        toggle_path=malloc(length);
+        if (toggle_path) {
+            memcpy(toggle_path,toggles,length);
+            __atomic_store_n(&toggle_stop,0,__ATOMIC_RELEASE);
+            if (!pthread_create(&toggle_thread,NULL,toggle_watcher,toggle_path)) toggle_running=1;
+            else { free(toggle_path); toggle_path=NULL; }
+        }
+    }
+    pthread_mutex_unlock(&toggle_lifecycle_lock);
     write_lock();
     hook_map=map; hook_unmap=unmap; hook_invalidate=invalidate;
     for (size_t i=0;i<vma_count;++i) if (vmas[i].kind!=KIND_RESERVED) queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);

@@ -23,12 +23,14 @@
 #include <map>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <atomic>
 #include <vector>
 #include <utility>
 #include "prepare_game.h"
+#include "embedded_prepare.h"
 
 extern "C" int gow3_probe_main(int argc,char **argv);
 extern "C" FILE *gow3_uwp_fopen(const char *path,const char *mode);
@@ -489,6 +491,28 @@ static bool prepare_game(std::string const& dump,std::string const& prepared,boo
     std::printf("Prepared game files in %lld ms: %s\n",static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now()-started).count()),prepared.c_str());
     return true;
+}
+
+// Called from an MTA worker of a host that owns its UI. Reuse the same
+// preparation code and cache format as the standalone loader; never launch
+// the guest, choose another folder, or mutate the process environment here.
+extern "C" int gow3_uwp_prepare_selected_dump(const char *dump,const char *engine_root) {
+    if(!dump||!*dump||!engine_root||!*engine_root) return GOW3_PREPARE_INVALID_ARGUMENT;
+    static std::mutex prepare_mutex;
+    std::lock_guard<std::mutex> guard(prepare_mutex);
+    try {
+        const std::string root(engine_root),prepared=root+"\\Prepared",user=root+"\\user";
+        const auto ensure_directory=[](const std::string& path) {
+            auto wide=winrt::to_hstring(path);
+            if(CreateDirectoryW(wide.c_str(),nullptr)) return true;
+            if(GetLastError()!=ERROR_ALREADY_EXISTS) return false;
+            const DWORD attr=GetFileAttributesW(wide.c_str());
+            return attr!=INVALID_FILE_ATTRIBUTES&&(attr&FILE_ATTRIBUTE_DIRECTORY)!=0;
+        };
+        if(!ensure_directory(root)||!ensure_directory(prepared)||!ensure_directory(user))
+            return GOW3_PREPARE_STORAGE_ERROR;
+        return prepare_game(dump,prepared,false,false) ? GOW3_PREPARE_OK : GOW3_PREPARE_FAILED;
+    } catch(...) { return GOW3_PREPARE_FAILED; }
 }
 
 static void loader() {
