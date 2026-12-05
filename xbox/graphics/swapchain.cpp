@@ -13,6 +13,18 @@ Swapchain::Swapchain(const Instance& i,const Frontend::WindowSDL& w) : instance(
     Create(w.GetWidth(),w.GetHeight());
 }
 Swapchain::~Swapchain()=default;
+bool Swapchain::ReleaseHostSurface() {
+    if(!bridge) return true;
+    if(!bridge->PrepareHostRelease()) return false;
+    // Drop the native swapchain only after the Vulkan and D3D12 queues are
+    // idle. The CoreWindow belongs to the host, not to this wrapper.
+    images.clear(); images_view.clear();
+    image_acquired.clear(); present_ready.clear();
+    bridge.reset();
+    image_count=0; image_index=frame_index=0;
+    needs_recreation=true;
+    return true;
+}
 void Swapchain::Create(u32 w,u32 h) {
     bridge.reset();
     bridge=std::make_unique<Gow3Uwp::Presenter>(instance.GetPhysicalDevice(),instance.GetDevice(),

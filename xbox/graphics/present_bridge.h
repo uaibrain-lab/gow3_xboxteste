@@ -9,6 +9,8 @@ public:
     Presenter(vk::PhysicalDevice physical, vk::Device device, vk::Queue queue, u32 family,
               u32 width, u32 height);
     ~Presenter();
+    // Call only after every presentation and submission producer stops.
+    bool PrepareHostRelease() noexcept;
     vk::Image Image() const;
     vk::ImageView View() const;
     vk::Semaphore Acquired() const;

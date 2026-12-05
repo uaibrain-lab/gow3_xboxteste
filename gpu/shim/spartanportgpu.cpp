@@ -201,6 +201,7 @@ std::condition_variable g_window_cv;
 bool g_window_ready;
 #ifdef GOW3_UWP
 bool g_embedded_window;
+bool g_graphics_workers_stopped;
 std::atomic<bool> g_window_stop{false};
 #endif
 } // namespace
@@ -306,6 +307,7 @@ extern "C" int spartanportgpu_enable_embedded_window(void) {
     std::scoped_lock lock{g_window_mutex};
     if (g_window_ready || g_window_thread.joinable()) return 0;
     g_embedded_window=true;
+    g_graphics_workers_stopped=false;
     return 1;
 }
 extern "C" int spartanportgpu_stop_window_pump(void) {
@@ -327,7 +329,14 @@ extern "C" int spartanportgpu_stop_graphics_workers(void) {
     Libraries::VideoOut::StopPresentationForHost();
     if (liverpool && (!liverpool->IsGpuIdle() || liverpool->PendingCommands())) return 0;
     if (liverpool) liverpool->StopCommandProcessor();
+    g_graphics_workers_stopped=true;
     return 1;
+}
+// Explicitly relinquish the native swapchain while keeping the renderer
+// and guest backing alive for their remaining destruction steps.
+extern "C" int spartanportgpu_release_host_surface(void) {
+    if (!g_embedded_window || !g_graphics_workers_stopped || g_window_thread.joinable()) return 0;
+    return !presenter || presenter->ReleaseHostSurface();
 }
 extern "C" int spartanportgpu_release_window_wrapper(void) {
     if (!g_embedded_window || g_window_thread.joinable() || presenter || liverpool) return 0;

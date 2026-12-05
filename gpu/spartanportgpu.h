@@ -26,6 +26,10 @@ int spartanportgpu_stop_window_pump(void);
 /* Stops presentation and command workers only after all GPU/copy producers
  * and deferred work have quiesced. Does not destroy the presenter. */
 int spartanportgpu_stop_graphics_workers(void);
+/* After graphics and window-pump workers, and every other GPU producer,
+ * have stopped: retire queue work and release the native swapchain.
+ * Does not release the renderer itself or grant permission to resume UI. */
+int spartanportgpu_release_host_surface(void);
 int spartanportgpu_release_window_wrapper(void);
 /* Timer producers must be quiescent; does not clear pending handlers. */
 int spartanportgpu_stop_kernel_service(void);

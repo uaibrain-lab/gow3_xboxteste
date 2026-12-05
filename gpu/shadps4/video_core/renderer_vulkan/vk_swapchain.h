@@ -23,6 +23,10 @@ class Swapchain {
 public:
     explicit Swapchain(const Instance& instance, const Frontend::WindowSDL& window);
     ~Swapchain();
+#ifdef GOW3_UWP
+    // Terminal for this swapchain instance; no subsequent Acquire/Present.
+    bool ReleaseHostSurface();
+#endif
 
     /// Creates (or recreates) the swapchain with a given size.
     void Create(u32 width, u32 height);

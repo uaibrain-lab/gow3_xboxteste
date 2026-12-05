@@ -467,6 +467,22 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
 }
 
+#ifdef GOW3_UWP
+bool Presenter::ReleaseHostSurface() {
+    // No producer may record or present after this boundary. Reuse the
+    // schedulers' own timeline waits, then the native bridge fence.
+    if(host_surface_released) return true;
+    try {
+        draw_scheduler.Finish();
+        present_scheduler.Finish();
+        flip_scheduler.Finish();
+        if(!swapchain.ReleaseHostSurface()) return false;
+        host_surface_released=true;
+        return true;
+    } catch(...) { return false; }
+}
+#endif
+
 Presenter::~Presenter() {
 
     draw_scheduler.Finish();
@@ -478,8 +494,8 @@ Presenter::~Presenter() {
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
-        vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
+        vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyFence(frame.present_done);
     }
 }

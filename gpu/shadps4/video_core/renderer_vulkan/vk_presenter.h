@@ -52,6 +52,10 @@ class Presenter {
 public:
     Presenter(Frontend::WindowSDL& window, AmdGpu::Liverpool* liverpool);
     ~Presenter();
+#ifdef GOW3_UWP
+    // Coordinator only after graphics workers and all other producers stop.
+    bool ReleaseHostSurface();
+#endif
 
     HostPasses::PostProcessingPass::Settings& GetPPSettingsRef() {
         return pp_settings;
@@ -127,6 +131,9 @@ private:
     Scheduler present_scheduler;
     Scheduler flip_scheduler;
     Swapchain swapchain;
+#ifdef GOW3_UWP
+    bool host_surface_released=false;
+#endif
     Runtime runtime;
     std::unique_ptr<Rasterizer> rasterizer;
     VideoCore::TextureCache& texture_cache;

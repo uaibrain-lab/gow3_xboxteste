@@ -52,10 +52,15 @@ struct Presenter::Impl {
     HANDLE event=nullptr;
     UINT64 tick=0;
     bool first=true;
+    bool host_release_ready=false;
     void WaitNative() {
-        if (fence->GetCompletedValue() >= tick) return;
+        const auto completed=fence->GetCompletedValue();
+        if (completed==UINT64_MAX) throw std::runtime_error("Native presentation device removed");
+        if (completed >= tick) return;
         Check(fence->SetEventOnCompletion(tick,event),"Native fence event");
         if (WaitForSingleObject(event,10000)!=WAIT_OBJECT_0) throw std::runtime_error("Native presentation timed out");
+        const auto after=fence->GetCompletedValue();
+        if (after==UINT64_MAX||after<tick) throw std::runtime_error("Native presentation fence not completed");
     }
     void Submit(std::span<const vk::Semaphore> waits,std::span<const vk::Semaphore> signals) {
         std::array<vk::PipelineStageFlags,1> stages{vk::PipelineStageFlagBits::eAllCommands};
@@ -68,13 +73,29 @@ struct Presenter::Impl {
         Check(queue.submit(submit,*vk_fence),"Submit presentation bridge");
         Check(device.waitForFences(*vk_fence,true,10'000'000'000ULL),"Wait presentation bridge");
     }
+    // Host-controlled release: unlike the standalone destructor, propagate
+    // synchronization failure and leave the swapchain owned by the engine.
+    bool PrepareHostRelease() noexcept {
+        if(host_release_ready) return true;
+        try {
+            if(!device || !native_queue || !fence || !event || !swapchain) return false;
+            Check(device.waitIdle(),"Wait Vulkan device for host surface release");
+            Check(native_queue->Signal(fence.Get(),++tick),"Signal native host-release fence");
+            WaitNative();
+            host_release_ready=true;
+            return true;
+        } catch(const std::exception& e) {
+            std::fprintf(stderr,"UWP presenter host release blocked: %s\n",e.what());
+            return false;
+        } catch(...) { return false; }
+    }
     ~Impl() {
-        if(native_queue && fence) {
+        if(!host_release_ready && native_queue && fence) {
             native_queue->Signal(fence.Get(),++tick);
             if(event) { try { WaitNative(); } catch(...) {} }
         }
         if(device) {
-            device.waitIdle();
+            if(!host_release_ready) device.waitIdle();
             device.destroyImageView(view);
             device.destroyImage(image);
             device.freeMemory(memory);
@@ -143,6 +164,7 @@ Presenter::Presenter(vk::PhysicalDevice physical,vk::Device device,vk::Queue que
     std::printf("CoreWindow presentation bridge: %ux%u, shared image %llu KiB\n",width,height,static_cast<unsigned long long>(req.size>>10));
 }
 Presenter::~Presenter()=default;
+bool Presenter::PrepareHostRelease() noexcept { return impl && impl->PrepareHostRelease(); }
 vk::Image Presenter::Image() const {return impl->image;}
 vk::ImageView Presenter::View() const {return impl->view;}
 vk::Semaphore Presenter::Acquired() const {return *impl->acquired;}
