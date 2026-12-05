@@ -5,6 +5,8 @@ extern "C" {
 #endif
 typedef struct Gow3UwpAudioStream Gow3UwpAudioStream;
 int gow3_uwp_audio_init(void);
+/* Returns 0 while any source voice is live; call at session quiescence. */
+int gow3_uwp_audio_shutdown(void);
 int gow3_uwp_audio_channels(void);
 Gow3UwpAudioStream* gow3_uwp_audio_open(int channels,int is_float);
 void gow3_uwp_audio_close(Gow3UwpAudioStream* stream);

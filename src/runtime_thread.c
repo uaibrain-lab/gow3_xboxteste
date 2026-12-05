@@ -50,6 +50,9 @@ typedef struct GuestThread {
     ThreadAttr attr;
     char name[32];
     int detached, finished, joined, host_owned;
+#ifdef GOW3_UWP
+    HANDLE native_exit; /* owned handle to the OS thread; survives pthread_detach */
+#endif
     /* What the thread waits for (runtime_wait_begin), for runtime_wait_report. */
     const char *wait_kind;
     char wait_object[40];
@@ -72,6 +75,47 @@ static _Thread_local int32_t guest_errno;
 static const unsigned char *tls_template;
 static uint64_t tls_filesz, tls_memsz, tls_align=16;
 static size_t created, joined_count, exited;
+#ifdef GOW3_UWP
+static int guest_admission_closed;
+static size_t pending_guest_creates;
+
+/* Only the session coordinator may close admission, once the guest has been
+ * asked to stop. This does not cancel running threads or callbacks. */
+void runtime_thread_close_guest_admission(void) {
+    pthread_mutex_lock(&lock);
+    guest_admission_closed=1;
+    pthread_mutex_unlock(&lock);
+}
+
+void runtime_thread_drain_status(RuntimeThreadDrainStatus *out) {
+    if (!out) return;
+    pthread_mutex_lock(&lock);
+    *out=(RuntimeThreadDrainStatus){0};
+    out->admission_closed=guest_admission_closed;
+    out->pending_creates=pending_guest_creates;
+    for (GuestThread *t=threads;t;t=t->next) {
+        if (t->host_owned) { ++out->host_records; continue; }
+        if (!t->native_exit) ++out->unknown_native_exit;
+        else if (WaitForSingleObject(t->native_exit,0)==WAIT_OBJECT_0) ++out->native_exited;
+        else ++out->native_not_exited;
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+/* Close tracking handles only after native exits are proven. This is NOT
+ * permission to free guest TLS, joinable pthread state or host callbacks. */
+int runtime_thread_release_exit_tracking(void) {
+    pthread_mutex_lock(&lock);
+    int ok=guest_admission_closed&&!pending_guest_creates;
+    for (GuestThread *t=threads;ok&&t;t=t->next)
+        if (!t->host_owned&&(!t->native_exit||WaitForSingleObject(t->native_exit,0)!=WAIT_OBJECT_0))
+            ok=0;
+    if (ok) for (GuestThread *t=threads;t;t=t->next)
+        if (!t->host_owned&&t->native_exit) { CloseHandle(t->native_exit); t->native_exit=NULL; }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+#endif
 
 void runtime_set_main_tls(const void *data,uint64_t filesz,uint64_t memsz,uint64_t align) {
     tls_template=data; tls_filesz=filesz; tls_memsz=memsz; tls_align=align ? align : 16;
@@ -332,6 +376,12 @@ static void set_host_priority(const char *name,int guest_prio) {
 #endif
 static void *host_start(void *p) {
     GuestThread *t=p;
+#ifdef GOW3_UWP
+    HANDLE native=NULL;
+    if (!DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),
+                         &native,SYNCHRONIZE,FALSE,0)) native=NULL;
+    pthread_mutex_lock(&lock); t->native_exit=native; pthread_mutex_unlock(&lock);
+#endif
     attach(t);
     set_host_name(t->name);
     set_host_priority(t->name,t->attr.prio);
@@ -349,6 +399,12 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     if (a) { t->attr=*a; t->attr.next=NULL; }
     t->entry=entry; t->argument=argument; t->detached=t->attr.detached;
     snprintf(t->name,sizeof(t->name),"%s",name ? name : "guest");
+#ifdef GOW3_UWP
+    pthread_mutex_lock(&lock);
+    if (guest_admission_closed) { pthread_mutex_unlock(&lock); free(t); return ERR(35); }
+    ++pending_guest_creates;
+    pthread_mutex_unlock(&lock);
+#endif
     pthread_attr_t host;
     pthread_attr_init(&host);
     uint64_t stack=t->attr.stack<MIN_STACK ? MIN_STACK : t->attr.stack;
@@ -368,9 +424,28 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     *out=t;
     int e=pthread_create(&t->host,&host,host_start,t);
     pthread_attr_destroy(&host);
-    if (e) { fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21); }
+    if (e) {
+#ifdef GOW3_UWP
+        pthread_mutex_lock(&lock);
+        GuestThread **at=&threads;
+        while (*at&&*at!=t) at=&(*at)->next;
+        if (*at==t) *at=t->next;
+        --pending_guest_creates;
+        pthread_mutex_unlock(&lock);
+        *out=NULL;
+        free(t);
+        return ERR(35);
+#else
+        fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21);
+#endif
+    }
     if (t->detached) pthread_detach(t->host);
-    pthread_mutex_lock(&lock); ++created; pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock);
+    ++created;
+#ifdef GOW3_UWP
+    --pending_guest_creates;
+#endif
+    pthread_mutex_unlock(&lock);
     printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
     return 0;
 }

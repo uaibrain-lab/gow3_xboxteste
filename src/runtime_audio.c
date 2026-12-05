@@ -59,6 +59,7 @@ _Static_assert(sizeof(PortState)==32,"AudioOut port state layout");
 
 static pthread_mutex_t table_lock=PTHREAD_MUTEX_INITIALIZER;
 static Port ports[PORTS];
+static int port_lock_initialized[PORTS];
 static int initialized, sdl_ready=-1;
 static size_t buffers_out, ports_opened;
 
@@ -147,8 +148,15 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     for (int i=first;i<=last;++i) if (!ports[i].used) { id=i; break; }
     if (id<0) { pthread_mutex_unlock(&table_lock); return ERR_PORT_FULL; }
     Port *p=&ports[id];
-    memset(p,0,sizeof(*p));
-    pthread_mutex_init(&p->lock,NULL);
+    /* Preserve an initialized mutex between port uses. Reopening is still
+     * serialized by table_lock; output/volume also take the port lock. */
+    if (!port_lock_initialized[id]) {
+        if (pthread_mutex_init(&p->lock,NULL)) { pthread_mutex_unlock(&table_lock); return ERR_PORT_FULL; }
+        port_lock_initialized[id]=1;
+    }
+    pthread_mutex_lock(&p->lock);
+    memset(p,0,offsetof(Port,lock));
+    memset((unsigned char *)p+offsetof(Port,dump),0,sizeof(*p)-offsetof(Port,dump));
     p->used=1; p->type=type; p->channels=channels[format]; p->is_float=format>=3 && format!=6;
     p->sample_bytes=p->is_float ? 4 : 2; p->frames=(int)length; p->std_layout=format>=6;
     for (int c=0;c<8;++c) p->volume[c]=VOLUME_0DB;
@@ -174,6 +182,7 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
         p->dump=fopen(path,"wb");
     }
     ++ports_opened;
+    pthread_mutex_unlock(&p->lock);
     pthread_mutex_unlock(&table_lock);
     printf("Runtime: audio port %d opened (type %d, %d ch, %s, %u frames%s)\n",id,type,p->channels,p->is_float ? "float" : "s16",length,
            p->downmix ? ", downmixed to stereo" : "");
@@ -199,9 +208,9 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
     int32_t error=0;
     pthread_mutex_lock(&table_lock);
     Port *p=port_of(handle,&error);
+    if (p) pthread_mutex_lock(&p->lock);
     pthread_mutex_unlock(&table_lock);
     if (!p) return error;
-    pthread_mutex_lock(&p->lock);
     size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
     uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
     if (data) {
@@ -282,10 +291,10 @@ static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *vo
     int32_t error=0;
     pthread_mutex_lock(&table_lock);
     Port *p=port_of(handle,&error);
+    if (p) pthread_mutex_lock(&p->lock);
     pthread_mutex_unlock(&table_lock);
     if (!p) return error;
-    if (!volume) return ERR_INVALID_POINTER;
-    pthread_mutex_lock(&p->lock);
+    if (!volume) { pthread_mutex_unlock(&p->lock); return ERR_INVALID_POINTER; }
     for (int c=0;c<8;++c) if (flags & (1<<c)) {
         if (volume[c]<0 || volume[c]>VOLUME_0DB) { pthread_mutex_unlock(&p->lock); return ERR_INVALID_VOLUME; }
         p->volume[c]=volume[c];
@@ -297,26 +306,54 @@ static ABI int32_t audio_state(int32_t handle, PortState *state) {
     int32_t error=0;
     pthread_mutex_lock(&table_lock);
     Port *p=port_of(handle,&error);
+    if (p) pthread_mutex_lock(&p->lock);
     pthread_mutex_unlock(&table_lock);
     if (!p) return error;
-    if (!state) return ERR_INVALID_POINTER;
+    if (!state) { pthread_mutex_unlock(&p->lock); return ERR_INVALID_POINTER; }
     memset(state,0,sizeof(*state));
     switch (p->type) {
     case 2: case 3: state->output=0x40; state->channel=1; break;          /* headphone */
     case 4: state->output=0x04; state->channel=1; state->volume=127; break; /* pad speaker */
     default: state->output=0x01; state->channel=(uint8_t)(p->channels>2 ? 2 : p->channels); break;
     }
+    pthread_mutex_unlock(&p->lock);
     return 0;
 }
 static ABI int32_t audio_last_time(int32_t handle, uint64_t *time) {
     int32_t error=0;
     pthread_mutex_lock(&table_lock);
     Port *p=port_of(handle,&error);
+    if (p) pthread_mutex_lock(&p->lock);
     pthread_mutex_unlock(&table_lock);
     if (!p) return error;
-    if (!time) return ERR_INVALID_POINTER;
-    *time=p->last_output_us; return 0;
+    if (!time) { pthread_mutex_unlock(&p->lock); return ERR_INVALID_POINTER; }
+    *time=p->last_output_us;
+    pthread_mutex_unlock(&p->lock);
+    return 0;
 }
+
+#ifdef GOW3_UWP
+/* The coordinator must already have stopped every caller into this module.
+ * In particular no audio output may be waiting on a port's mutex. */
+int runtime_audio_shutdown_quiescent(void) {
+    pthread_mutex_lock(&table_lock);
+    for (int i=0;i<PORTS;++i) {
+        Port *p=&ports[i];
+        if (p->stream) AudioDestroy(p->stream);
+        if (p->dump) fclose(p->dump);
+        p->stream=NULL; p->dump=NULL; p->used=0;
+        if (port_lock_initialized[i]) {
+            if (pthread_mutex_destroy(&p->lock)) { pthread_mutex_unlock(&table_lock); return 0; }
+            port_lock_initialized[i]=0;
+        }
+        memset(p,0,sizeof(*p));
+    }
+    int ok=gow3_uwp_audio_shutdown();
+    if (ok) { initialized=0; sdl_ready=-1; buffers_out=ports_opened=0; }
+    pthread_mutex_unlock(&table_lock);
+    return ok;
+}
+#endif
 
 static const RuntimeExport exports[]={
     {"sceAudioOutInit",audio_init}, {"sceAudioOutOpen",audio_open}, {"sceAudioOutClose",audio_close},

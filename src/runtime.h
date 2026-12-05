@@ -48,6 +48,18 @@ void runtime_set_procparam(void *param);
 void **runtime_application_heap_api(void);
 uintptr_t runtime_thread_resolve(const char *name);
 void runtime_thread_report(void);
+#ifdef GOW3_UWP
+typedef struct {
+    int admission_closed;
+    size_t pending_creates, native_exited, native_not_exited, unknown_native_exit, host_records;
+} RuntimeThreadDrainStatus;
+void runtime_thread_close_guest_admission(void);
+void runtime_thread_drain_status(RuntimeThreadDrainStatus *out);
+/* Terminal operation on tracking handles, not a full session reset. */
+int runtime_thread_release_exit_tracking(void);
+/* Only after all audio callers and callback producers have quiesced. */
+int runtime_audio_shutdown_quiescent(void);
+#endif
 /* Counts a guest sched_yield (zero_sleep 0) or a zero-length sleep (1) for the report (#209). */
 void runtime_thread_count_yield(int zero_sleep);
 void runtime_set_main_tls(const void *data, uint64_t filesz, uint64_t memsz, uint64_t align);

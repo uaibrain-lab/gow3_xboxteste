@@ -15,6 +15,7 @@ IXAudio2MasteringVoice* master=nullptr;
 std::mutex engine_mutex;
 bool engine_failed=false;
 int device_channels=2;
+unsigned live_streams=0;
 }
 struct Gow3UwpAudioStream final : IXAudio2VoiceCallback {
     IXAudio2SourceVoice* voice=nullptr;
@@ -56,9 +57,19 @@ extern "C" int gow3_uwp_audio_init() {
     std::printf("UWP XAudio2 output: %u Hz, %u channels\n",details.InputSampleRate,details.InputChannels);
     return 1;
 }
-extern "C" int gow3_uwp_audio_channels() { return device_channels; }
+extern "C" int gow3_uwp_audio_channels() { std::scoped_lock lock(engine_mutex); return device_channels; }
+extern "C" int gow3_uwp_audio_shutdown() {
+    std::scoped_lock lock(engine_mutex);
+    if(live_streams) return 0;
+    if(master) { master->DestroyVoice(); master=nullptr; }
+    if(engine) { engine->Release(); engine=nullptr; }
+    engine_failed=false; device_channels=2;
+    return 1;
+}
 extern "C" Gow3UwpAudioStream* gow3_uwp_audio_open(int channels,int is_float) {
     if(!gow3_uwp_audio_init()) return nullptr;
+    std::scoped_lock lock(engine_mutex);
+    if(!engine) return nullptr;
     auto stream=new Gow3UwpAudioStream;
     WAVEFORMATEXTENSIBLE format{};
     format.Format.wFormatTag=WAVE_FORMAT_EXTENSIBLE;
@@ -79,11 +90,14 @@ extern "C" Gow3UwpAudioStream* gow3_uwp_audio_open(int channels,int is_float) {
         std::fprintf(stderr,"UWP XAudio2 stream failed: 0x%08x\n",unsigned(result));
         if(stream->voice) stream->voice->DestroyVoice();delete stream;return nullptr;
     }
+    ++live_streams;
     return stream;
 }
 extern "C" void gow3_uwp_audio_close(Gow3UwpAudioStream* stream) {
     if(!stream) return;
     stream->voice->DestroyVoice();delete stream;
+    std::scoped_lock lock(engine_mutex);
+    --live_streams;
 }
 extern "C" int gow3_uwp_audio_queued(Gow3UwpAudioStream* stream) { return stream->queued.load(); }
 extern "C" void gow3_uwp_audio_put(Gow3UwpAudioStream* stream,const void* data,int bytes) {
