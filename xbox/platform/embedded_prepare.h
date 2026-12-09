@@ -30,6 +30,13 @@ unsigned gow3_uwp_boot_plan_argc(const Gow3BootPlan *plan);
 const char *gow3_uwp_boot_plan_argument(const Gow3BootPlan *plan,unsigned index);
 const char *gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan *plan);
 void gow3_uwp_destroy_boot_plan(Gow3BootPlan *plan);
+// Apply original loader environment for one exclusive motor session.
+// Does not start the guest, pager or renderer. Must precede those components.
+// Host must serialize access to SPARTAN_* process variables; restore only
+// after all engine workers and callbacks have stopped (or before any started).
+// On failure retry restore before allowing another engine session.
+int gow3_uwp_apply_boot_environment(const Gow3BootPlan *plan);
+int gow3_uwp_restore_boot_environment_quiescent(void);
 #ifdef __cplusplus
 }
 #endif

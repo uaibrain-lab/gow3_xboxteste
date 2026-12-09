@@ -29,6 +29,7 @@
 #include <atomic>
 #include <vector>
 #include <utility>
+#include <optional>
 #include "prepare_game.h"
 #include "embedded_prepare.h"
 
@@ -568,6 +569,7 @@ struct Gow3BootPlan {
     std::vector<std::string> arguments;
     std::string resolution;
     std::string direct_memory;
+    std::string dump,engine_root,user;
 };
 
 static bool known_resolution(const std::string& name) {
@@ -624,6 +626,9 @@ extern "C" int gow3_uwp_prepare_boot_plan(const char* dump,const char* engine_ro
         const std::string root(engine_root);
         auto plan=make_boot_plan(dump,root+"\\Prepared",root+"\\user",resolution,"boot",false);
         if(!plan) return GOW3_PREPARE_FAILED;
+        plan->dump=dump;
+        plan->engine_root=root;
+        plan->user=root+"\\user";
         *out=plan.release();
         return GOW3_PREPARE_OK;
     } catch(...) { return GOW3_PREPARE_FAILED; }
@@ -639,6 +644,132 @@ extern "C" const char* gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan* plan
     return plan?plan->direct_memory.c_str():nullptr;
 }
 extern "C" void gow3_uwp_destroy_boot_plan(Gow3BootPlan* plan) { delete plan; }
+
+// The original engine consumes process environment variables. A host must
+// serialize all GoW3 sessions and must not mutate these variables concurrently.
+// Preserve both CRT and native values; do not redirect host logs or cwd.
+namespace {
+struct EnvironmentEntry {
+    std::string key;
+    std::wstring wide_key;
+    std::optional<std::string> crt_previous;
+    std::optional<std::wstring> native_previous;
+    bool changed=false;
+};
+std::mutex environment_mutex;
+std::vector<EnvironmentEntry> environment_entries;
+bool environment_active=false;
+
+bool read_native_environment(const std::wstring& key,std::optional<std::wstring>& result) {
+    SetLastError(ERROR_SUCCESS);
+    DWORD length=GetEnvironmentVariableW(key.c_str(),nullptr,0);
+    if(!length) {
+        const DWORD error=GetLastError();
+        if(error==ERROR_ENVVAR_NOT_FOUND) { result.reset(); return true; }
+        if(error==ERROR_SUCCESS) { result=std::wstring(); return true; }
+        return false;
+    }
+    std::wstring value(length,L'\0');
+    const DWORD written=GetEnvironmentVariableW(key.c_str(),value.data(),length);
+    if(written>=length) return false;
+    if(!written&&GetLastError()!=ERROR_SUCCESS) return false;
+    value.resize(written);
+    result=std::move(value);
+    return true;
+}
+
+bool restore_environment_locked() {
+    bool ok=true;
+    for(auto i=environment_entries.rbegin();i!=environment_entries.rend();++i) {
+        if(!i->changed) continue;
+        const bool crt_ok=_putenv_s(i->key.c_str(),i->crt_previous ? i->crt_previous->c_str() : "")==0;
+        bool native_ok=SetEnvironmentVariableW(i->wide_key.c_str(),
+            i->native_previous ? i->native_previous->c_str() : nullptr)!=FALSE;
+        if(!native_ok&&!i->native_previous&&GetLastError()==ERROR_ENVVAR_NOT_FOUND) native_ok=true;
+        if(crt_ok&&native_ok) i->changed=false;
+        else ok=false;
+    }
+    if(ok) { environment_entries.clear(); environment_active=false; }
+    return ok;
+}
+
+bool apply_environment_locked(const std::map<std::string,std::string>& values) {
+    environment_entries.reserve(values.size());
+    // Snapshot everything before the first mutation.
+    for(auto const& [key,value]:values) {
+        EnvironmentEntry entry;
+        entry.key=key;
+        entry.wide_key=winrt::to_hstring(key).c_str();
+        if(const char* old=std::getenv(key.c_str())) entry.crt_previous=old;
+        if(!read_native_environment(entry.wide_key,entry.native_previous)) return false;
+        environment_entries.push_back(std::move(entry));
+    }
+    for(auto& entry:environment_entries) {
+        const auto& value=values.at(entry.key);
+        const auto wide_value=winrt::to_hstring(value);
+        entry.changed=true; // even a partial update must be rolled back
+        if(_putenv_s(entry.key.c_str(),value.c_str())!=0 ||
+           !SetEnvironmentVariableW(entry.wide_key.c_str(),wide_value.c_str())) return false;
+    }
+    return true;
+}
+
+std::map<std::string,std::string> embedded_environment(const Gow3BootPlan& plan) {
+    std::map<std::string,std::string> values={
+        {"SPARTAN_UWP_LAUNCHER","1"},
+        {"SPARTAN_PRECOMPILE_DUMP",plan.dump},
+        {"SPARTAN_GPU_USER_DIR",plan.user},
+        {"SPARTAN_UWP_SWAP_FILE",plan.engine_root+"\\gow3-swap.bin"},
+        {"SPARTAN_CONFIG",plan.user+"\\graphics.cfg"},
+        {"SPARTAN_PAD_FILE",plan.engine_root+"\\controls.txt"},
+        {"SPARTAN_CAPTURE_TRIGGER",plan.engine_root+"\\capture.txt"},
+        {"SPARTAN_TOGGLE_FILE",plan.engine_root+"\\toggles.txt"},
+        {"SPARTAN_UPSCALER","off"},{"SPARTAN_READBACK_LINEAR","1"},
+        {"SPARTAN_NO_MSAA","1"},{"SPARTAN_DRAW_PIPE","1"},
+        {"SPARTAN_VK_RECORD_THREAD","1"},{"SPARTAN_COPY_THREADS","2"},
+        {"SPARTAN_PREP_WORKERS","0"},{"SPARTAN_PIPELINE_CACHE","1"},
+        {"SPARTAN_BACKGROUND_WARMUP","0"},{"SPARTAN_PARALLEL_WARMUP","1"},
+        {"SPARTAN_PIPELINE_BINARIES","1"},{"SPARTAN_STREAM_MEMORY","cached"},
+        {"SPARTAN_ASYNC_SHADERS","1"},{"SPARTAN_DEFERRED_READBACK","1"},
+        {"SPARTAN_STALE_READBACK","1"},{"SPARTAN_GLYPHS","xbox"},
+        {"SPARTAN_UWP_RENDER_RES",plan.resolution},{"SPARTAN_DMEM_MB",plan.direct_memory},
+        {"SPARTAN_ENGINE_FPS","60"},{"SPARTAN_VBLANK_HZ","60"}
+    };
+    // Exactly the three booleans written by Arara's GoW3 graphics page.
+    // Resolution is already validated by the boot plan; no debug override.
+    std::ifstream config(winrt::to_hstring(plan.user+"\\graphics.cfg").c_str());
+    for(std::string line;std::getline(config,line);) {
+        if(!line.empty()&&line.back()=='\r') line.pop_back();
+        const auto split=line.find('=');
+        if(split==std::string::npos) continue;
+        const auto key=line.substr(0,split),value=line.substr(split+1);
+        if(value!="0"&&value!="1") continue;
+        if(key=="async_shaders") values["SPARTAN_ASYNC_SHADERS"]=value;
+        else if(key=="deferred_readback") values["SPARTAN_DEFERRED_READBACK"]=value;
+        else if(key=="stale_readback") values["SPARTAN_STALE_READBACK"]=value;
+    }
+    return values;
+}
+}
+
+extern "C" int gow3_uwp_apply_boot_environment(const Gow3BootPlan* plan) {
+    if(!plan||plan->engine_root.empty()||plan->dump.empty()) return 0;
+    std::lock_guard<std::mutex> guard(environment_mutex);
+    if(environment_active||!environment_entries.empty()) return 0;
+    try {
+        const auto values=embedded_environment(*plan);
+        if(apply_environment_locked(values)) { environment_active=true; return 1; }
+    } catch(...) {}
+    // A failed rollback retains its snapshot for explicit retry. Never
+    // allow a second session to overwrite the original host values.
+    restore_environment_locked();
+    return 0;
+}
+extern "C" int gow3_uwp_restore_boot_environment_quiescent() {
+    std::lock_guard<std::mutex> guard(environment_mutex);
+    return restore_environment_locked() ? 1 : 0;
+}
+
 
 static void loader() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
