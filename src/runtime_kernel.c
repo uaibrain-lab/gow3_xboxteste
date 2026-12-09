@@ -94,10 +94,24 @@ uint64_t runtime_process_time_counter(void) { return process_time_counter(); }
 uint64_t runtime_tsc_frequency(void) { return tsc_frequency(); }
 uint64_t runtime_read_tsc(void) { return read_tsc(); }
 /* Sleeps are noted for the thread report: a thread that polls in a loop shows up sleeping, called from its loop. */
-static int sleep_ns(uint64_t ns,uintptr_t caller) {
+static int sleep_ns_remaining(uint64_t ns,uintptr_t caller,uint64_t *remaining) {
+    if(remaining) *remaining=0;
     if (!ns) runtime_thread_count_yield(1);
     else runtime_wait_begin("sleep",NULL,NULL,NULL,caller);
-#ifdef _WIN32
+#ifdef GOW3_EMBEDDED_HOST
+    uint64_t left=ns;
+    if (!left && !runtime_guest_stop_requested()) compat_sleep_ns(0);
+    while(left && !runtime_guest_stop_requested()) {
+        const uint64_t slice=left>20000000 ? 20000000 : left;
+        compat_sleep_ns(slice);
+        left-=slice;
+    }
+    if(runtime_guest_stop_requested() && (left || !ns)) {
+        if(remaining) *remaining=left;
+        if(ns) runtime_wait_end();
+        return ECANCELED;
+    }
+#elif defined(_WIN32)
     compat_sleep_ns(ns);
 #else
     struct timespec t={.tv_sec=(time_t)(ns/1000000000),.tv_nsec=(long)(ns%1000000000)};
@@ -106,14 +120,27 @@ static int sleep_ns(uint64_t ns,uintptr_t caller) {
     if (ns) runtime_wait_end();
     return 0;
 }
-static ABI int32_t kernel_usleep(uint32_t usec) { sleep_ns((uint64_t)usec*1000,(uintptr_t)__builtin_return_address(0)); return 0; }
-static ABI int32_t posix_usleep(uint32_t usec) { sleep_ns((uint64_t)usec*1000,(uintptr_t)__builtin_return_address(0)); return 0; }
-static ABI uint32_t posix_sleep(uint32_t seconds) { sleep_ns((uint64_t)seconds*1000000000,(uintptr_t)__builtin_return_address(0)); return 0; }
+static ABI int32_t kernel_usleep(uint32_t usec) {
+    const int e=sleep_ns_remaining((uint64_t)usec*1000,(uintptr_t)__builtin_return_address(0),NULL);
+    return e ? ERR(runtime_guest_errno(e)) : 0;
+}
+static ABI int32_t posix_usleep(uint32_t usec) {
+    const int e=sleep_ns_remaining((uint64_t)usec*1000,(uintptr_t)__builtin_return_address(0),NULL);
+    return e ? fail_posix(e) : 0;
+}
+static ABI uint32_t posix_sleep(uint32_t seconds) {
+    uint64_t remaining=0;
+    sleep_ns_remaining((uint64_t)seconds*1000000000,(uintptr_t)__builtin_return_address(0),&remaining);
+    return (uint32_t)((remaining+999999999)/1000000000);
+}
 static ABI int32_t posix_nanosleep(const GuestTimespec *rq,GuestTimespec *rem) {
     if (!rq || rq->nsec<0 || rq->nsec>=1000000000 || rq->sec<0) return fail_posix(EINVAL);
-    sleep_ns((uint64_t)rq->sec*1000000000+(uint64_t)rq->nsec,(uintptr_t)__builtin_return_address(0));
-    if (rem) { rem->sec=0; rem->nsec=0; }
-    return 0;
+    if ((uint64_t)rq->sec > (UINT64_MAX-(uint64_t)rq->nsec)/1000000000) return fail_posix(EINVAL);
+    uint64_t remaining=0;
+    const int e=sleep_ns_remaining((uint64_t)rq->sec*1000000000+(uint64_t)rq->nsec,
+        (uintptr_t)__builtin_return_address(0),&remaining);
+    if (rem) { rem->sec=remaining/1000000000; rem->nsec=remaining%1000000000; }
+    return e ? fail_posix(e) : 0;
 }
 static ABI int32_t kernel_nanosleep(const GuestTimespec *rq,GuestTimespec *rem) {
     return posix_nanosleep(rq,rem) ? ERR(*runtime_errno()) : 0;

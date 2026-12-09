@@ -37,6 +37,12 @@ void gow3_uwp_destroy_boot_plan(Gow3BootPlan *plan);
 // On failure retry restore before allowing another engine session.
 int gow3_uwp_apply_boot_environment(const Gow3BootPlan *plan);
 int gow3_uwp_restore_boot_environment_quiescent(void);
+/* One-shot real loader worker. Run only on dedicated MTA with bound host window;
+ * return means worker returned, not that guest threads or GPU are released.
+ * Do not dispatch from the library before complete teardown/reset is available. */
+int gow3_uwp_run_prepared_plan(Gow3BootPlan *plan,int *loader_status);
+/* Requests cancellation of cooperative guest waits. Does not force termination. */
+int gow3_uwp_request_guest_stop(void);
 #ifdef __cplusplus
 }
 #endif

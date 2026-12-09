@@ -770,6 +770,64 @@ extern "C" int gow3_uwp_restore_boot_environment_quiescent() {
     std::lock_guard<std::mutex> guard(environment_mutex);
     return restore_environment_locked() ? 1 : 0;
 }
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_request_guest_stop(void);
+extern "C" int runtime_guest_stop_requested(void);
+namespace {
+std::mutex embedded_run_mutex;
+enum class EmbeddedRunState { Idle, Starting, Running, Returned, Failed };
+EmbeddedRunState embedded_run_state=EmbeddedRunState::Idle;
+}
+// Dedicated MTA worker only. The coordinator owns the plan and window.
+// A returned worker is NOT permission to restore the library.
+extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status) {
+    if(!plan||!loader_status||plan->arguments.empty()) return 0;
+    {
+        std::lock_guard<std::mutex> guard(core_window_mutex);
+        if(!host_window_bound) return 0;
+    }
+    {
+        std::lock_guard<std::mutex> guard(embedded_run_mutex);
+        if(embedded_run_state!=EmbeddedRunState::Idle || runtime_guest_stop_requested()) return 0;
+        embedded_run_state=EmbeddedRunState::Starting;
+    }
+    if(!gow3_uwp_apply_boot_environment(plan)) {
+        std::lock_guard<std::mutex> guard(embedded_run_mutex);
+        embedded_run_state=EmbeddedRunState::Failed;
+        return 0;
+    }
+    try {
+        std::vector<char*> args;
+        for(auto& argument:plan->arguments) args.push_back(argument.data());
+        args.push_back(nullptr);
+        {
+            std::lock_guard<std::mutex> guard(embedded_run_mutex);
+            if(runtime_guest_stop_requested()) {
+                embedded_run_state=EmbeddedRunState::Returned;
+                *loader_status=20;
+                return 1;
+            }
+            embedded_run_state=EmbeddedRunState::Running;
+        }
+        runtime_memory_start_paging();
+        *loader_status=gow3_probe_main(static_cast<int>(plan->arguments.size()),args.data());
+        runtime_request_guest_stop();
+        std::lock_guard<std::mutex> guard(embedded_run_mutex);
+        embedded_run_state=EmbeddedRunState::Returned;
+        return 1;
+    } catch(...) {
+        runtime_request_guest_stop();
+        std::lock_guard<std::mutex> guard(embedded_run_mutex);
+        embedded_run_state=EmbeddedRunState::Failed;
+        return 0;
+    }
+}
+extern "C" int gow3_uwp_request_guest_stop() {
+    std::lock_guard<std::mutex> guard(embedded_run_mutex);
+    if(embedded_run_state==EmbeddedRunState::Idle) return 0;
+    return runtime_request_guest_stop();
+}
+#endif
 
 
 static void loader() {
