@@ -24,6 +24,14 @@ static _Atomic size_t memory_calls;
 #define TLS_MODULES 8
 static struct { const void *data; uint64_t filesz, memsz; } tls_modules[TLS_MODULES];
 static _Thread_local unsigned char *tls_blocks[TLS_MODULES];
+#ifdef GOW3_UWP
+void runtime_thread_release_module_tls_current(void) {
+    for (unsigned i=0;i<TLS_MODULES;++i) {
+        free(tls_blocks[i]);
+        tls_blocks[i]=NULL;
+    }
+}
+#endif
 static void *process_param;
 void runtime_set_procparam(void *param) { process_param=param; }
 static ABI void *guest_procparam(void) { return process_param; }

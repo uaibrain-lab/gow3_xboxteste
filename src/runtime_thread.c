@@ -52,6 +52,8 @@ typedef struct GuestThread {
     int detached, finished, joined, host_owned;
 #ifdef GOW3_UWP
     HANDLE native_exit; /* owned handle to the OS thread; survives pthread_detach */
+    int host_detached; /* host callback thread explicitly relinquished its guest TLS */
+    int native_reaped; /* joinable pthread has been joined by the coordinator */
 #endif
     /* What the thread waits for (runtime_wait_begin), for runtime_wait_report. */
     const char *wait_kind;
@@ -78,6 +80,7 @@ static size_t created, joined_count, exited;
 #ifdef GOW3_UWP
 static int guest_admission_closed;
 static size_t pending_guest_creates;
+static int thread_records_released;
 
 /* Only the session coordinator may close admission, once the guest has been
  * asked to stop. This does not cancel running threads or callbacks. */
@@ -94,7 +97,11 @@ void runtime_thread_drain_status(RuntimeThreadDrainStatus *out) {
     out->admission_closed=guest_admission_closed;
     out->pending_creates=pending_guest_creates;
     for (GuestThread *t=threads;t;t=t->next) {
-        if (t->host_owned) { ++out->host_records; continue; }
+        if (t->host_owned) {
+            ++out->host_records;
+            if (!t->host_detached) ++out->host_attached;
+            continue;
+        }
         if (!t->native_exit) ++out->unknown_native_exit;
         else if (WaitForSingleObject(t->native_exit,0)==WAIT_OBJECT_0) ++out->native_exited;
         else ++out->native_not_exited;
@@ -191,6 +198,79 @@ void runtime_thread_attach_main(void) {
     snprintf(t->name,sizeof(t->name),"main");
     set_host_name(t->name);
 }
+#ifdef GOW3_UWP
+/* Host-owned guest callers must invoke this on their own thread, outside all
+ * guest frames and after their final guest callback. No guest destructors are
+ * run here: a caller that owns guest pthread keys must run them beforehand.
+ * Retain the record until all guest/HLE references are gone. */
+int runtime_thread_detach_host_current(void) {
+    GuestThread *t=current;
+    if (!t) return 1;
+    if (!t->host_owned) return 0;
+    if (tls_slot!=TLS_OUT_OF_INDEXES && !TlsSetValue(tls_slot,NULL)) return 0;
+    runtime_thread_release_module_tls_current();
+    runtime_thread_clear_key_values_current();
+    runtime_fault_recover=NULL;
+    guest_errno=0;
+    current=NULL;
+    pthread_mutex_lock(&lock);
+    t->host_detached=1;
+    pthread_mutex_unlock(&lock);
+    return 1;
+}
+
+/* Terminal reaping after admission has closed AND every caller of the
+ * guest/HLE/thread APIs is quiescent. Never run concurrently with a callback,
+ * join, detach, diagnostic traversal or the guest main thread. A detached
+ * host record proves TLS relinquishment, not that its native thread exited. */
+int runtime_thread_reap_quiescent(void) {
+    pthread_mutex_lock(&lock);
+    if (!guest_admission_closed || pending_guest_creates) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    if (thread_records_released) { pthread_mutex_unlock(&lock); return 1; }
+    for (GuestThread *t=threads;t;t=t->next) {
+        if (t->host_owned ? !t->host_detached :
+            (!t->native_exit || WaitForSingleObject(t->native_exit,0)!=WAIT_OBJECT_0 || !t->finished)) {
+            pthread_mutex_unlock(&lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    /* Native exit is proven; reap pthreads that were never joined/detached.
+     * No lock across pthread_join and no freeing on partial failure. */
+    for (GuestThread *t=threads;t;t=t->next) {
+        if (!t->host_owned && !t->detached && !t->joined && !t->native_reaped) {
+            if (pthread_join(t->host,NULL)) return 0;
+            t->native_reaped=1;
+        }
+    }
+    pthread_mutex_lock(&lock);
+    while (threads) {
+        GuestThread *t=threads;
+        threads=t->next;
+        if (t->native_exit) CloseHandle(t->native_exit);
+        _aligned_free(t->tls_block);
+        free(t);
+    }
+    while (attributes) {
+        ThreadAttr *a=attributes;
+        attributes=a->next;
+        free(a);
+    }
+    tls_template=NULL;
+    tls_filesz=tls_memsz=0;
+    tls_align=16;
+    if (tls_slot!=TLS_OUT_OF_INDEXES) {
+        if (!TlsFree(tls_slot)) { pthread_mutex_unlock(&lock); return 0; }
+        tls_slot=TLS_OUT_OF_INDEXES;
+    }
+    thread_records_released=1;
+    pthread_mutex_unlock(&lock);
+    return 1;
+}
+#endif
 /* The calling thread's record (NULL for host threads that never ran guest code): owners of guest locks. */
 void *runtime_thread_self(void) { return current; }
 static uint64_t monotonic_ns(void) {
@@ -387,6 +467,12 @@ static void *host_start(void *p) {
     set_host_priority(t->name,t->attr.prio);
     if (!exit_setjmp(t)) t->result=t->entry(t->argument);
     runtime_thread_keys_cleanup();
+#ifdef GOW3_UWP
+    runtime_thread_release_module_tls_current();
+    /* TCB remains valid until every guest/HLE user has drained. */
+    if (tls_slot!=TLS_OUT_OF_INDEXES) TlsSetValue(tls_slot,NULL);
+    current=NULL;
+#endif
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
     return t->result;
 }
@@ -401,7 +487,7 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     snprintf(t->name,sizeof(t->name),"%s",name ? name : "guest");
 #ifdef GOW3_UWP
     pthread_mutex_lock(&lock);
-    if (guest_admission_closed) { pthread_mutex_unlock(&lock); free(t); return ERR(35); }
+    if (guest_admission_closed || thread_records_released) { pthread_mutex_unlock(&lock); free(t); return ERR(35); }
     ++pending_guest_creates;
     pthread_mutex_unlock(&lock);
 #endif

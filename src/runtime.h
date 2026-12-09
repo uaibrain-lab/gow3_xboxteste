@@ -58,12 +58,20 @@ void runtime_thread_report(void);
 #ifdef GOW3_UWP
 typedef struct {
     int admission_closed;
-    size_t pending_creates, native_exited, native_not_exited, unknown_native_exit, host_records;
+    size_t pending_creates, native_exited, native_not_exited, unknown_native_exit, host_records, host_attached;
 } RuntimeThreadDrainStatus;
 void runtime_thread_close_guest_admission(void);
 void runtime_thread_drain_status(RuntimeThreadDrainStatus *out);
 /* Terminal operation on tracking handles, not a full session reset. */
 int runtime_thread_release_exit_tracking(void);
+/* On the owning callback thread, after its last guest call. No destructors. */
+int runtime_thread_detach_host_current(void);
+/* After all guest/HLE/diagnostic users are quiescent, closes native handles,
+ * joins unreaped joinable threads, frees TCBs/attrs and releases the TLS slot.
+ * Do not call release_exit_tracking first. Terminal until full reset exists. */
+int runtime_thread_reap_quiescent(void);
+void runtime_thread_release_module_tls_current(void);
+void runtime_thread_clear_key_values_current(void);
 /* Only after all audio callers and callback producers have quiesced. */
 int runtime_audio_shutdown_quiescent(void);
 /* File users must be quiescent. Close and flush guest descriptors first,

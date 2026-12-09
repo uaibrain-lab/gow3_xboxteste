@@ -272,6 +272,9 @@ typedef void (ABI *KeyDestructor)(void *);
 static struct { int used; KeyDestructor destructor; } keys[KEYS];
 static pthread_mutex_t key_lock=PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local void *key_values[KEYS];
+#ifdef GOW3_UWP
+void runtime_thread_clear_key_values_current(void) { memset(key_values,0,sizeof(key_values)); }
+#endif
 static ABI int32_t key_create(uint32_t *key,KeyDestructor destructor) {
     if (!key) return ERR(22);
     pthread_mutex_lock(&key_lock);
@@ -301,9 +304,13 @@ void runtime_thread_keys_cleanup(void) {
         int any=0;
         for (uint32_t i=1;i<KEYS;++i) {
             void *value=key_values[i];
-            if (!value || !keys[i].used || !keys[i].destructor) continue;
+            if (!value) continue;
+            pthread_mutex_lock(&key_lock);
+            KeyDestructor destructor=keys[i].used ? keys[i].destructor : NULL;
+            pthread_mutex_unlock(&key_lock);
+            if (!destructor) continue;
             key_values[i]=NULL; any=1;
-            keys[i].destructor(value);
+            destructor(value);
         }
         if (!any) break;
     }
