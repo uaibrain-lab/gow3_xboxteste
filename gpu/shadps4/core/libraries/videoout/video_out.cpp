@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include "common/assert.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/libs.h"
+#include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/system/userservice.h"
 #include "core/libraries/videoout/driver.h"
 #include "core/libraries/videoout/video_out.h"
@@ -19,6 +21,9 @@ extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern "C" void runtime_wait_begin(const char* kind, const char* object, const void* address,
                                    const void* holder, uintptr_t caller);
 extern "C" void runtime_wait_end(void);
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_guest_stop_requested(void);
+#endif
 #endif
 
 namespace Libraries::VideoOut {
@@ -390,11 +395,18 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
     runtime_wait_begin("vblank", nullptr, port, nullptr,
                        reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    while(prev_counter==port->vblank_status.count && !runtime_guest_stop_requested())
+        port->vblank_cv.wait_for(lock,std::chrono::milliseconds(20));
+    const bool canceled=runtime_guest_stop_requested();
+#else
     port->vblank_cv.wait(lock, [&]() { return prev_counter != port->vblank_status.count; });
+    const bool canceled=false;
+#endif
 #ifdef GOW3_UWP
     runtime_wait_end();
 #endif
-    return ORBIS_OK;
+    return canceled ? ORBIS_KERNEL_ERROR_ECANCELED : ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceVideoOutColorSettingsSetGamma(SceVideoOutColorSettings* settings, float gamma) {

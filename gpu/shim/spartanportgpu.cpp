@@ -65,7 +65,12 @@ int runtime_memory_clear_gpu_hooks_quiescent(void);
 
 Frontend::WindowSDL* g_window = nullptr;
 
-namespace Libraries::GnmDriver { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+namespace Libraries::GnmDriver {
+void RegisterLib(Core::Loader::SymbolsResolver* sym);
+#ifdef GOW3_EMBEDDED_HOST
+void ClearSubmissionStateQuiescent();
+#endif
+}
 namespace Libraries::AvPlayer { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
 namespace Libraries::VideoOut {
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
@@ -378,6 +383,7 @@ extern "C" int spartanportgpu_release_renderer_quiescent(void) {
         Core::Memory::Instance()->ClearRasterizerQuiescent();
         presenter.reset();
         liverpool.reset();
+        Libraries::GnmDriver::ClearSubmissionStateQuiescent();
         g_renderer_released=true;
         return 1;
     } catch(...) { return 0; }
@@ -452,6 +458,12 @@ static void KernelServiceThread(std::stop_token stoken) {
 }
 
 void StartKernelService() {
+#ifdef GOW3_EMBEDDED_HOST
+    // The prior session's queue release drained canceled handlers and stopped
+    // the context. Restart before starting its sole new executor.
+    if (service_thread.joinable()) return;
+    io_context.restart();
+#endif
     service_thread = std::jthread{KernelServiceThread};
 }
 #ifdef GOW3_UWP
@@ -490,7 +502,9 @@ extern "C" int spartanportgpu_release_kernel_queues_quiescent(void) {
         // dispatching a guest event or rearming themselves.
         context.poll();
         context.stop();
+        if(!SpartanCopy::ResetQuiescent()) return 0;
         g_symbols.clear();
+        g_sdk_version=0;
         return 1;
     } catch(...) { return 0; }
 }

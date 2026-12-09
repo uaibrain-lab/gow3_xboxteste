@@ -146,7 +146,8 @@ struct Values {
 
 Values& Get();
 
-/// Reads the file, then the environment overrides. Called once at start.
+/// Reads the file, then the environment overrides. Embedded: only at each
+/// exclusive boot, before guest hooks and renderer threads are created.
 void Load();
 /// Checks the loaded choice before the first frame; unsupported FSR 4 uses FSR 3.1.
 void ConfigureUpscalerSupport(bool fsr4, bool fsr411);

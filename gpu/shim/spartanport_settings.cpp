@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -173,6 +174,13 @@ Values& Get() {
 
 void Load() {
     auto& v = Get();
+#ifdef GOW3_EMBEDDED_HOST
+    // Before new graphics threads or guest hooks exist. Reconstruct the
+    // complete default profile at its stable address, then load this game's
+    // config; never inherit previous guest pointers or absent config keys.
+    v.~Values();
+    new (&v) Values{};
+#endif
     if (FILE* file = std::fopen(Path(), "r")) {
         char line[256];
         while (std::fgets(line, sizeof(line), file)) {

@@ -3,6 +3,8 @@
 
 #include "gnm_error.h"
 #include "gnmdriver.h"
+#include <chrono>
+#include <algorithm>
 
 #include "common/assert.h"
 #include "common/debug.h"
@@ -32,6 +34,9 @@ std::unique_ptr<AmdGpu::Liverpool> liverpool;
 extern "C" void runtime_wait_begin(const char* kind, const char* object, const void* address,
                                    const void* holder, uintptr_t caller);
 extern "C" void runtime_wait_end(void);
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_guest_stop_requested(void);
+#endif
 #endif
 
 namespace Libraries::GnmDriver {
@@ -90,7 +95,7 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
     cv_lock.notify_all();
 }
 
-static void WaitGpuIdle() {
+static bool WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
 #ifdef GOW3_UWP
@@ -98,11 +103,32 @@ static void WaitGpuIdle() {
     runtime_wait_begin("GPU idle", "submission done", &submission_lock, nullptr,
                        reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    while(submission_lock && !runtime_guest_stop_requested())
+        cv_lock.wait_for(lock,std::chrono::milliseconds(20));
+    const bool can_submit=!runtime_guest_stop_requested();
+#else
     cv_lock.wait(lock, [] { return submission_lock == 0; });
+    const bool can_submit=true;
+#endif
 #ifdef GOW3_UWP
     runtime_wait_end();
 #endif
+    return can_submit;
 }
+#ifdef GOW3_EMBEDDED_HOST
+// Called only after guest/IRQ producers and the command processor stopped.
+void ClearSubmissionStateQuiescent() {
+    std::scoped_lock lock{m_submit_lock,m_wait_idle};
+    submission_lock=0;
+    frames_submitted=0;
+    send_init_packet=true;
+    sdk_version=0;
+    std::fill_n(asc_next_offs_dw,Liverpool::NumComputeRings,0u);
+    tessellation_factors_ring_addr=static_cast<VAddr>(-1);
+    DebugState.is_using_fsr=false;
+}
+#endif
 
 // Write a special ending NOP packet with N DWs data block
 static inline u32* WriteTrailingNop(u32* cmdbuf, u32 data_block_size) {
@@ -313,7 +339,7 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
     }
 
     std::scoped_lock lk{m_submit_lock};
-    WaitGpuIdle();
+    if (!WaitGpuIdle()) return;
 
     if (DebugState.ShouldPauseInSubmit()) {
         DebugState.PauseGuestThreads();
@@ -2310,7 +2336,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     const auto size_dw = dcb_sizes_in_bytes[count - 1] / 4;
 
     std::scoped_lock lk{m_submit_lock};
-    WaitGpuIdle();
+    if (!WaitGpuIdle()) return ORBIS_KERNEL_ERROR_ECANCELED;
 
     const s32 patch_result =
         PatchFlipRequest(cmdbuf, size_dw, vo_handle, buf_idx, flip_mode, flip_arg, nullptr /*unk*/);
@@ -2353,7 +2379,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
     }
 
     std::scoped_lock lk{m_submit_lock};
-    WaitGpuIdle();
+    if (!WaitGpuIdle()) return ORBIS_KERNEL_ERROR_ECANCELED;
 
     return PerformSubmit(count, const_cast<const u32**>(dcb_gpu_addrs), dcb_sizes_in_bytes,
                          const_cast<const u32**>(ccb_gpu_addrs), ccb_sizes_in_bytes);
@@ -2370,9 +2396,10 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
-    WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
-        submission_lock = true;
+    if (!WaitGpuIdle()) return ORBIS_KERNEL_ERROR_ECANCELED;
+    {
+        std::scoped_lock idle_lock{m_wait_idle};
+        if (!liverpool->IsGpuIdle()) submission_lock = true;
     }
     liverpool->SubmitDone();
     send_init_packet = true;
