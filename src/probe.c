@@ -1328,9 +1328,9 @@ int main(int argc, char **argv) {
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     publish_engine_fps();
-    #ifdef GOW3_EMBEDDED_HOST
+#ifdef GOW3_EMBEDDED_HOST
     if (runtime_guest_stop_requested()) return 20;
-    #endif
+#endif
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
             int init_executable=0;
@@ -1437,7 +1437,7 @@ int gow3_probe_release_loader_quiescent(void) {
     entered_game=gpu_enabled=0;
     cpu_missing_sets=0;
     page_size=0;
-    exe_base=0;
+    /* exe_base belongs to the non-Windows watchdog only. */
     if (isa_table) {
         free(isa_table->sites);
         free(isa_table->hits);
