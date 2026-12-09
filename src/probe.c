@@ -1328,6 +1328,9 @@ int main(int argc, char **argv) {
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     publish_engine_fps();
+    #ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return 20;
+    #endif
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
             int init_executable=0;
@@ -1347,6 +1350,9 @@ int main(int argc, char **argv) {
         runtime_set_procparam(image+procparam);
         /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
         for (uint64_t m=0;m<module_count;++m) {
+#ifdef GOW3_EMBEDDED_HOST
+            if (runtime_guest_stop_requested()) return 20;
+#endif
             printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);
             typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
             int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
@@ -1364,6 +1370,7 @@ int main(int argc, char **argv) {
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
 #ifdef GOW3_EMBEDDED_HOST
     bootstrap_recovery=NULL;
+    if (runtime_guest_stop_requested()) return 20;
 #endif
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
@@ -1394,7 +1401,7 @@ int main(int argc, char **argv) {
  * explicit loader bootstrap failures only. Neither guest exit nor a host
  * stop request may jump here while native/HLE code is executing. */
 int gow3_probe_main(int argc,char **argv) {
-    if (bootstrap_recovery || loader_released || argc<2 || !argv) return 20;
+    if (bootstrap_recovery || loader_released || argc<2 || !argv || runtime_guest_stop_requested()) return 20;
     spartanport_jmp_buf recovery;
     bootstrap_recovery=&recovery;
     int result;
@@ -1428,6 +1435,9 @@ int gow3_probe_release_loader_quiescent(void) {
     memset(modules,0,sizeof(modules));
     engine_fps_at=engine_rounded_at=0;
     entered_game=gpu_enabled=0;
+    cpu_missing_sets=0;
+    page_size=0;
+    exe_base=0;
     if (isa_table) {
         free(isa_table->sites);
         free(isa_table->hits);

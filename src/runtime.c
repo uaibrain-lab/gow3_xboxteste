@@ -35,12 +35,14 @@ static _Atomic size_t memory_calls;
 #define TLS_MODULES 8
 static struct { const void *data; uint64_t filesz, memsz; } tls_modules[TLS_MODULES];
 static _Thread_local unsigned char *tls_blocks[TLS_MODULES];
+static _Thread_local uint32_t guard_owner;
 #ifdef GOW3_UWP
 void runtime_thread_release_module_tls_current(void) {
     for (unsigned i=0;i<TLS_MODULES;++i) {
         free(tls_blocks[i]);
         tls_blocks[i]=NULL;
     }
+    guard_owner=0;
 }
 #endif
 static void *process_param;
@@ -71,6 +73,9 @@ static ABI void *guest_tls_get_addr(const uint64_t *index) {
 }
 
 int runtime_start_checked(uint64_t flags) {
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested() || !runtime_kernel_begin_session()) return 0;
+#endif
     capabilities = flags;
     if (!(flags & 1)) return 1;
 #ifdef _WIN32
@@ -169,11 +174,20 @@ void runtime_clear_guest_bindings_quiescent(void) {
     process_param=NULL;
     application_heap_api=NULL;
     report_hook=NULL;
+#ifdef GOW3_EMBEDDED_HOST
+    capabilities=0;
+    stack_canary=0;
+    calls_init=calls_atexit=calls_cxa=0;
+    atomic_store_explicit(&guards_acquired,0,memory_order_relaxed);
+    atomic_store_explicit(&guards_released,0,memory_order_relaxed);
+    atomic_store_explicit(&memory_calls,0,memory_order_relaxed);
+    /* Keep next_guard_owner monotonic across sessions. Owning threads
+     * clear their own TLS during detach, not from this coordinator. */
+#endif
 }
 #endif
 static ABI void guest_finalize(void *dso) { runtime_finalize(dso); }
 static _Atomic uint32_t next_guard_owner=1;
-static _Thread_local uint32_t guard_owner;
 static ABI int guard_acquire(uint64_t *guard) {
     _Atomic uint64_t *state = (_Atomic uint64_t *)guard;
     /* Dump libc uses the low byte for completion and the dword at +4 as lock.

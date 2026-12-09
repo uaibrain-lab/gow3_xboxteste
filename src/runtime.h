@@ -70,6 +70,8 @@ void runtime_thread_close_guest_admission(void);
 /* Cooperative stop, not thread termination. Cleanup/unlock remain legal. */
 int runtime_request_guest_stop(void);
 int runtime_guest_stop_requested(void);
+/* Reset the guest process epoch on its exclusive boot worker, before native calls. */
+int runtime_kernel_begin_session(void);
 int runtime_thread_all_drained(void);
 /* Only after complete release; no external callbacks or new starts. */
 int runtime_thread_reset_quiescent(void);

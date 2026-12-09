@@ -43,6 +43,14 @@ static int32_t fail_posix(int e) { *runtime_errno()=runtime_guest_errno(e); retu
 /* ---- clocks and sleeping ---- */
 static struct timespec process_start;
 __attribute__((constructor)) static void remember_start(void) { clock_gettime(CLOCK_MONOTONIC,&process_start); }
+#ifdef GOW3_EMBEDDED_HOST
+int runtime_kernel_begin_session(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC,&now)) return 0;
+    process_start=now;
+    return 1;
+}
+#endif
 static int host_clock(uint32_t id,clockid_t *out) {
     switch (id) {
     case 0: case 9: case 10: *out=CLOCK_REALTIME; return 1;            /* REALTIME(_PRECISE/_FAST) */
@@ -77,7 +85,8 @@ static ABI int32_t posix_clock_getres(uint32_t id,GuestTimespec *ts) {
 }
 static ABI uint64_t process_time(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
-    return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000+(uint64_t)((t.tv_nsec-process_start.tv_nsec)/1000);
+    const int64_t elapsed=(int64_t)(t.tv_sec-process_start.tv_sec)*INT64_C(1000000000)+(int64_t)(t.tv_nsec-process_start.tv_nsec);
+    return elapsed>0 ? (uint64_t)elapsed/1000 : 0;
 }
 static ABI uint64_t process_time_counter(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);

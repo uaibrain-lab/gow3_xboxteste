@@ -806,6 +806,7 @@ extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status)
         embedded_run_state=EmbeddedRunState::Starting;
     }
     if(!gow3_uwp_apply_boot_environment(plan)) {
+        runtime_request_guest_stop();
         std::lock_guard<std::mutex> guard(embedded_run_mutex);
         embedded_run_state=EmbeddedRunState::Failed;
         return 0;
