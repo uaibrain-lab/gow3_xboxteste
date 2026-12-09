@@ -61,12 +61,61 @@ static uint64_t read64(FILE *f) {
     return n;
 }
 static size_t round_page(size_t size) { return (size + page_size - 1) & ~(page_size - 1); }
+#ifdef GOW3_UWP
+/* Only loader-owned allocations, not the guest memory/pager pool. All are
+ * independent VirtualAlloc reservations (including runtime_low_map).
+ * The coordinator must stop all guest, HLE, GPU and diagnostic users first. */
+static void *loader_maps[32], *loader_heap[16];
+static FILE *loader_files[4];
+static size_t loader_map_count, loader_heap_count;
+static PVOID loader_veh;
+static int loader_released;
+static void remember_loader_map(void *p) {
+    if (loader_map_count==sizeof(loader_maps)/sizeof(loader_maps[0])) {
+        VirtualFree(p,0,MEM_RELEASE);
+        fail("loader mapping registry exhausted");
+    }
+    loader_maps[loader_map_count++]=p;
+}
+static void *loader_calloc(size_t count,size_t size) {
+    if (loader_heap_count==sizeof(loader_heap)/sizeof(loader_heap[0])) return NULL;
+    void *p=calloc(count,size);
+    if (p) loader_heap[loader_heap_count++]=p;
+    return p;
+}
+static FILE *loader_fopen(const char *path,const char *mode) {
+    for (size_t i=0;i<sizeof(loader_files)/sizeof(loader_files[0]);++i) {
+        if (!loader_files[i]) {
+            loader_files[i]=fopen(path,mode);
+            return loader_files[i];
+        }
+    }
+    return NULL;
+}
+static int loader_fclose(FILE *file) {
+    for (size_t i=0;i<sizeof(loader_files)/sizeof(loader_files[0]);++i)
+        if (loader_files[i]==file) { loader_files[i]=NULL; break; }
+    return fclose(file);
+}
+#else
+#define loader_calloc calloc
+#define loader_fopen fopen
+#define loader_fclose fclose
+#endif
 static void *allocate(size_t size) {
     void *low=runtime_low_map(size,PROT_READ|PROT_WRITE);
-    if (low) return low;
+    if (low) {
+#ifdef GOW3_UWP
+        remember_loader_map(low);
+#endif
+        return low;
+    }
 #ifdef _WIN32
     void *p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!p) fail("VirtualAlloc failed");
+#ifdef GOW3_UWP
+    remember_loader_map(p);
+#endif
 #else
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) fail("mmap failed");
@@ -313,7 +362,15 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     if (code==0xC0000008 /* STATUS_INVALID_HANDLE */) return fatal_exception(info);
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#ifndef GOW3_EMBEDDED_HOST
 static LONG WINAPI unhandled_fault(EXCEPTION_POINTERS *info) { return fatal_exception(info); }
+#endif
+#ifdef GOW3_UWP
+static int install_loader_veh(void) {
+    if (!loader_veh) loader_veh=AddVectoredExceptionHandler(1,vectored_fault);
+    return loader_veh!=NULL;
+}
+#endif
 /* Guest code reads its TCB with `mov rax, gs:[0]` (link_*.py rewrote fs:[0]); on Windows
  * the displacement becomes the TEB TLS slot that holds the guest TCB (runtime_thread.c). */
 uint32_t runtime_thread_tcb_offset(void);
@@ -791,7 +848,7 @@ static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size, 
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
 static void apply_patches(const char *path, Segment *segments, uint64_t ns, const Reloc *relocs, uint64_t nr) {
-    FILE *f=fopen(path,"rb");
+    FILE *f=loader_fopen(path,"rb");
     char magic[8];
     if (!f || fread(magic,1,8,f)!=8 || memcmp(magic,"G3PATCH2",8)) fail("invalid patch file");
     uint64_t base=read64(f), count=read64(f), bytes=0, rebased=0;
@@ -820,7 +877,7 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
         bytes+=length;
     }
     if (fgetc(f)!=EOF) fail("trailing data in patch file");
-    fclose(f);
+    loader_fclose(f);
     printf("Patches: %" PRIu64 " writes, %" PRIu64 " bytes applied, %" PRIu64 " pointers rebased\n",count,bytes,rebased);
 }
 /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
@@ -885,10 +942,15 @@ int gow3_probe_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
 #endif
+#ifndef GOW3_EMBEDDED_HOST
     setvbuf(stdout, NULL, _IONBF, 0);
+#endif
+#ifdef GOW3_UWP
+    if (loader_released) return 20; /* terminal until full session reset exists */
+#endif
 #ifdef GOW3_UWP
     if (argc==2 && !strcmp(argv[1],"--memory-selftest")) {
-        AddVectoredExceptionHandler(1,vectored_fault);
+        if (!install_loader_veh()) return 20;
         return runtime_memory_selftest();
     }
 #endif
@@ -965,11 +1027,11 @@ int main(int argc, char **argv) {
         return 20;
     }
     if (content_profile) {
-        FILE *profile=fopen(content_profile,"rb");
+        FILE *profile=loader_fopen(content_profile,"rb");
         unsigned char data[28];
         if (!profile) fail("cannot open content profile");
         if (fread(data,1,sizeof(data),profile)!=sizeof(data) || fgetc(profile)!=EOF || memcmp(data,"G3CONT01",8)) fail("invalid content profile");
-        fclose(profile);
+        loader_fclose(profile);
         uint32_t values[5];
         for (unsigned i=0;i<5;++i) {
             unsigned char *p=data+8+i*4;
@@ -996,7 +1058,12 @@ int main(int argc, char **argv) {
     spartanportgpu_register_kernel();
 #ifdef _WIN32
     SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
+#ifdef GOW3_UWP
+    if (!install_loader_veh()) return 20;
+#else
     AddVectoredExceptionHandler(1, vectored_fault);
+#endif
+#ifndef GOW3_EMBEDDED_HOST
     SetUnhandledExceptionFilter(unhandled_fault);
     if (getenv("SPARTAN_STRICT_HANDLES")) {
         PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict={0};
@@ -1005,6 +1072,7 @@ int main(int argc, char **argv) {
         if (!SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy,&strict,sizeof(strict)))
             fprintf(stderr,"SPARTAN_STRICT_HANDLES: policy not set (%lu)\n",GetLastError());
     }
+#endif /* standalone process-wide unhandled filter and mitigation */
     (void)timeout_seconds; /* no watchdog on Windows */
 #else
     page_size = (size_t)sysconf(_SC_PAGESIZE);
@@ -1020,7 +1088,7 @@ int main(int argc, char **argv) {
     sigemptyset(&alarm_action.sa_mask); sigaction(SIGALRM, &alarm_action, NULL);
     alarm(timeout_seconds); /* 0 disables the watchdog */
 #endif
-    FILE *f = fopen(argv[1], "rb");
+    FILE *f = loader_fopen(argv[1], "rb");
     if (!f) fail("cannot open boot file; run prepare.py first");
     char magic[8];
     if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, "G3PROBE1", 8) && memcmp(magic, "G3PROBE2", 8) && memcmp(magic,"G3PROBE3",8) && memcmp(magic,"G3PROBE4",8) && memcmp(magic,"G3PROBE5",8))) fail("bad boot file signature");
@@ -1036,8 +1104,8 @@ int main(int argc, char **argv) {
     int native_libc=linked && !strict_imports && (capabilities&1);
     uint64_t main_tls[4]={0};
     uint64_t nb=0,procparam=0;
-    uint64_t *bindings=calloc(import_count ? import_count : 1,sizeof(*bindings));
-    uint64_t *binding_kinds=calloc(import_count ? import_count : 1,sizeof(*binding_kinds));
+    uint64_t *bindings=loader_calloc(import_count ? import_count : 1,sizeof(*bindings));
+    uint64_t *binding_kinds=loader_calloc(import_count ? import_count : 1,sizeof(*binding_kinds));
     if (!bindings || !binding_kinds) fail("allocation failed");
     if (multi) {
         /* G3PROBE5: procparam, eboot TLS, module table, bindings (link_modules.py). */
@@ -1080,9 +1148,9 @@ int main(int argc, char **argv) {
             bindings[index]=address; binding_kinds[index]=kind;
         }
     }
-    Segment *segments = calloc(ns, sizeof(*segments));
-    Reloc *relocs = calloc(nr ? nr : 1, sizeof(*relocs));
-    names = calloc(import_count ? import_count : 1, sizeof(*names));
+    Segment *segments = loader_calloc(ns, sizeof(*segments));
+    Reloc *relocs = loader_calloc(nr ? nr : 1, sizeof(*relocs));
+    names = loader_calloc(import_count ? import_count : 1, sizeof(*names));
     if (!segments || !relocs || !names) fail("allocation failed");
     for (uint64_t i = 0; i < ns; ++i) {
         segments[i].address = read64(f);
@@ -1125,7 +1193,7 @@ int main(int argc, char **argv) {
     image = allocate(round_page(size) + stub_area);
     unsigned char *stubs = image + round_page(size);
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
-    fclose(f);
+    loader_fclose(f);
     if (isa_table && isa_table_matches(isa_table, image, size)) {
         printf("STOP: this CPU lacks %s and no rewrite table matches the image\n", missing);
         return 20;
@@ -1175,7 +1243,7 @@ int main(int argc, char **argv) {
     if (check_imports) {
         /* Lists every import the game would stop at, without running it (needs the GPU
          * library: without --cpu-only its symbols are registered above). */
-        unsigned char *checked=calloc(import_count ? import_count : 1,1);
+        unsigned char *checked=loader_calloc(import_count ? import_count : 1,1);
         if (!checked) fail("allocation failed");
         uint64_t missing=0;
         for (uint64_t i=0;i<nr;++i) {
@@ -1259,5 +1327,56 @@ int main(int argc, char **argv) {
     if (!stack) fail("cannot allocate guest main stack");
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    /* A natural return from the native entry is NOT a successful stop.
+     * The main worker may now return to the coordinator, but other guest
+     * threads can still be alive. Never grant permission to restore the UI. */
+    runtime_thread_close_guest_admission();
+    if (native_libc) runtime_thread_keys_cleanup();
+    if (!runtime_thread_detach_host_current()) return 22;
+    return 20;
+#else
     fail("entry unexpectedly returned");
+#endif
 }
+
+#ifdef GOW3_UWP
+/* External hard precondition: main worker returned, no guest callbacks,
+ * renderer/copy/pager/diagnostic producers or runtime users remain.
+ * This is terminal cleanup, not the signal that requests guest exit. */
+int gow3_probe_release_loader_quiescent(void) {
+    if (loader_released) return 1;
+    if (!runtime_thread_reap_quiescent()) return 0;
+    if (loader_veh) {
+        if (!RemoveVectoredExceptionHandler(loader_veh)) return 0;
+        loader_veh=NULL;
+    }
+    runtime_set_report_hook(NULL);
+    runtime_clear_guest_bindings_quiescent();
+    runtime_kernel_clear_guest_callbacks_quiescent();
+    if (gpu_enabled) spartanport_engine_fps_globals(0,0);
+    image=NULL;
+    names=NULL;
+    import_count=module_count=0;
+    memset(modules,0,sizeof(modules));
+    engine_fps_at=engine_rounded_at=0;
+    entered_game=gpu_enabled=0;
+    if (isa_table) {
+        free(isa_table->sites);
+        free(isa_table->hits);
+        free(isa_table);
+        isa_table=NULL;
+    }
+    while (loader_heap_count) free(loader_heap[--loader_heap_count]);
+    for (size_t i=0;i<sizeof(loader_files)/sizeof(loader_files[0]);++i)
+        if (loader_files[i]) loader_fclose(loader_files[i]);
+    /* Free each successful reservation once. On failure retain its address
+     * and remain terminal; coordinator cannot treat this as a clean stop. */
+    while (loader_map_count) {
+        if (!VirtualFree(loader_maps[loader_map_count-1],0,MEM_RELEASE)) return 0;
+        loader_maps[--loader_map_count]=NULL;
+    }
+    loader_released=1;
+    return 1;
+}
+#endif

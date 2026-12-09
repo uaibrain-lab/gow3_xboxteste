@@ -72,6 +72,12 @@ int runtime_thread_detach_host_current(void);
 int runtime_thread_reap_quiescent(void);
 void runtime_thread_release_module_tls_current(void);
 void runtime_thread_clear_key_values_current(void);
+/* Coordinator only after all guest, HLE, renderer and diagnostic users stop. */
+void runtime_clear_guest_bindings_quiescent(void);
+void runtime_kernel_clear_guest_callbacks_quiescent(void);
+/* Terminal loader image/VEH/allocation release; includes thread reaping.
+ * Not a stop request or proof that external callbacks are quiescent. */
+int gow3_probe_release_loader_quiescent(void);
 /* Only after all audio callers and callback producers have quiesced. */
 int runtime_audio_shutdown_quiescent(void);
 /* File users must be quiescent. Close and flush guest descriptors first,

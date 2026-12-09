@@ -137,6 +137,24 @@ void runtime_finalize(void *dso) {
         else handler.callback.plain();
     }
 }
+#ifdef GOW3_UWP
+/* The caller has already completed guest finalization where possible, and
+ * proven every callback user is stopped. Drop stale guest addresses; never
+ * execute arbitrary guest destructors on the coordinator thread. */
+void runtime_clear_guest_bindings_quiescent(void) {
+    pthread_mutex_lock(&handler_lock);
+    size_t active=0;
+    for (size_t i=0;i<handler_count;++i) active+=handlers[i].active!=0;
+    if (active) fprintf(stderr,"Runtime: discarding %zu uncalled exit handlers after quiescence\n",active);
+    free(handlers); handlers=NULL;
+    handler_count=handler_capacity=0;
+    pthread_mutex_unlock(&handler_lock);
+    memset(tls_modules,0,sizeof(tls_modules));
+    process_param=NULL;
+    application_heap_api=NULL;
+    report_hook=NULL;
+}
+#endif
 static ABI void guest_finalize(void *dso) { runtime_finalize(dso); }
 static _Atomic uint32_t next_guard_owner=1;
 static _Thread_local uint32_t guard_owner;

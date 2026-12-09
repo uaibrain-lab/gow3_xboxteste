@@ -247,6 +247,10 @@ int runtime_thread_reap_quiescent(void) {
         }
     }
     pthread_mutex_lock(&lock);
+    if (tls_slot!=TLS_OUT_OF_INDEXES) {
+        if (!TlsFree(tls_slot)) { pthread_mutex_unlock(&lock); return 0; }
+        tls_slot=TLS_OUT_OF_INDEXES;
+    }
     while (threads) {
         GuestThread *t=threads;
         threads=t->next;
@@ -262,10 +266,6 @@ int runtime_thread_reap_quiescent(void) {
     tls_template=NULL;
     tls_filesz=tls_memsz=0;
     tls_align=16;
-    if (tls_slot!=TLS_OUT_OF_INDEXES) {
-        if (!TlsFree(tls_slot)) { pthread_mutex_unlock(&lock); return 0; }
-        tls_slot=TLS_OUT_OF_INDEXES;
-    }
     thread_records_released=1;
     pthread_mutex_unlock(&lock);
     return 1;
