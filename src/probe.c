@@ -347,6 +347,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
+#ifndef GOW3_EMBEDDED_HOST
     if (code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
         code==EXCEPTION_STACK_OVERFLOW || code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_DATATYPE_MISALIGNMENT) {
         /* Faults in guest code, the loader or the runtime end the process with a report; drivers
@@ -360,6 +361,11 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     }
     /* SPARTAN_STRICT_HANDLES=1: a closed or invalid handle used anywhere is reported (diagnostics). */
     if (code==0xC0000008 /* STATUS_INVALID_HANDLE */) return fatal_exception(info);
+#endif
+    /* Embedded host: only resolve known ISA/memory faults above. Do not
+     * classify the entire host executable as guest code or kill the host
+     * for an unrelated exception. Unhandled guest faults are not yet
+     * recoverable; a coordinator must not enable boot on this basis. */
     return EXCEPTION_CONTINUE_SEARCH;
 }
 #ifndef GOW3_EMBEDDED_HOST

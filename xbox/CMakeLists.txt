@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.20)
 project(gow3_uwp LANGUAGES C CXX)
 option(GOW3_BUILD_GRAPHICS "Build the existing renderer for UWP" OFF)
 option(GOW3_LINK_RENDERER "Connect the existing renderer to the UWP loader" ON)
+option(GOW3_EMBEDDED_HOST "Build a static engine for an existing UWP host" OFF)
+if(GOW3_EMBEDDED_HOST AND (NOT GOW3_BUILD_GRAPHICS OR NOT GOW3_LINK_RENDERER))
+  message(FATAL_ERROR "Embedded GoW III requires the real UWP renderer")
+endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD_LIBRARIES "")
@@ -23,21 +27,41 @@ set(GOW3_UWP_SOURCES
   compat_win cpu_check isa_emulate isa_rewrite probe)
 list(TRANSFORM GOW3_UWP_SOURCES PREPEND "${GOW3_ROOT}/src/")
 list(TRANSFORM GOW3_UWP_SOURCES APPEND ".c")
-add_executable(gow3_uwp WIN32 platform/main.cpp platform/prepare_game.cpp platform/runtime_compat.c platform/milestone_services.c ${GOW3_UWP_SOURCES})
+set(GOW3_LOADER_SOURCES platform/main.cpp platform/prepare_game.cpp platform/runtime_compat.c platform/milestone_services.c ${GOW3_UWP_SOURCES})
+if(GOW3_EMBEDDED_HOST)
+  add_library(gow3_uwp STATIC ${GOW3_LOADER_SOURCES})
+  add_library(gow3::embedded ALIAS gow3_uwp)
+  target_compile_definitions(gow3_uwp PRIVATE GOW3_EMBEDDED_HOST)
+  # The host owns its executable, manifest, CoreWindow and linker settings.
+  # It must meet the original guest address/stack contract before boot.
+  set_property(TARGET gow3_uwp PROPERTY GOW3_EMBEDDED_HEADERS "${CMAKE_CURRENT_LIST_DIR}/platform/embedded_prepare.h")
+else()
+  add_executable(gow3_uwp WIN32 ${GOW3_LOADER_SOURCES})
+endif()
 target_include_directories(gow3_uwp PRIVATE "${GOW3_ROOT}" "${GOW3_ROOT}/src" platform platform/compat "${GOW3_PTHREAD}/include")
 target_compile_definitions(gow3_uwp PRIVATE GOW3_UWP NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _TIMESPEC_DEFINED
   GOW3_PREPARED_FORMAT="${GOW3_PREPARED_FORMAT}")
 target_compile_options(gow3_uwp PRIVATE /W3 $<$<COMPILE_LANGUAGE:C>:/clang:-Wno-deprecated-declarations> $<$<COMPILE_LANGUAGE:C>:/clang:-masm=att> $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
 set_source_files_properties("${GOW3_ROOT}/src/isa_emulate.c" PROPERTIES COMPILE_OPTIONS "/clang:-mgeneral-regs-only")
-target_link_options(gow3_uwp PRIVATE /APPCONTAINER /HIGHENTROPYVA:NO /STACK:16777216,16777216 /OPT:REF)
-target_link_directories(gow3_uwp BEFORE PRIVATE "$ENV{VCToolsInstallDir}/lib/x64/store")
+if(GOW3_EMBEDDED_HOST)
+  target_link_directories(gow3_uwp BEFORE PUBLIC "$ENV{VCToolsInstallDir}/lib/x64/store")
+else()
+  target_link_options(gow3_uwp PRIVATE /APPCONTAINER /HIGHENTROPYVA:NO /STACK:16777216,16777216 /OPT:REF)
+  target_link_directories(gow3_uwp BEFORE PRIVATE "$ENV{VCToolsInstallDir}/lib/x64/store")
+endif()
 target_link_libraries(gow3_uwp PRIVATE WindowsApp "${GOW3_PTHREAD}/lib/libwinpthread.dll.a")
-set(GOW3_LAYOUT "${CMAKE_BINARY_DIR}/layout")
+if(GOW3_EMBEDDED_HOST)
+  # Separate staging root: the host copies its contents into the one APPX.
+  set(GOW3_LAYOUT "${CMAKE_CURRENT_BINARY_DIR}/embedded-layout")
+  set_property(TARGET gow3_uwp PROPERTY GOW3_EMBEDDED_LAYOUT "${GOW3_LAYOUT}")
+else()
+  set(GOW3_LAYOUT "${CMAKE_BINARY_DIR}/layout")
+endif()
 if(GOW3_BUILD_GRAPHICS)
   add_compile_options(/clang:-Wno-unused-command-line-argument)
   set(GOW3_UWP ON)
   set(SPARTAN_LTO OFF CACHE BOOL "" FORCE)
-  add_subdirectory("${GOW3_ROOT}/gpu" "${CMAKE_BINARY_DIR}/gpu")
+  add_subdirectory("${GOW3_ROOT}/gpu" "${CMAKE_CURRENT_BINARY_DIR}/gpu")
   add_executable(uwp-dialog-input-test EXCLUDE_FROM_ALL ../tests/test_uwp_dialog_input.cpp graphics/window.cpp)
   target_include_directories(uwp-dialog-input-test PRIVATE "${GOW3_ROOT}/gpu/shim" "${GOW3_ROOT}/gpu/shadps4")
   target_compile_definitions(uwp-dialog-input-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -93,6 +117,17 @@ if(GOW3_BUILD_GRAPHICS)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_DXC_ROOT}/bin/x64/dxil.dll" "${GOW3_LAYOUT}"
     ${GOW3_LICENSE_COMMANDS})
 endif()
+if(GOW3_EMBEDDED_HOST)
+  # Stage only runtime dependencies and corresponding attribution. Never stage
+  # an engine executable, static archive, standalone manifest or game content.
+  add_custom_command(TARGET gow3_uwp POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${GOW3_LAYOUT}/ThirdParty" "${GOW3_LAYOUT}/Patches"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_ROOT}/patches/CUSA01623.xml" "${GOW3_LAYOUT}/Patches"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_DEPS_ROOT}/libwinpthread/bin/libwinpthread-1.dll" "${GOW3_LAYOUT}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_PTHREAD}/share/licenses/winpthreads/COPYING" "${GOW3_LAYOUT}/ThirdParty/winpthread-COPYING.txt"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_ROOT}/LICENSE" "${GOW3_LAYOUT}/ThirdParty/GoW3-LICENSE.txt"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_LIST_DIR}/CREDITS.md" "${GOW3_LAYOUT}/ThirdParty/GoW3-CREDITS.md")
+else()
 add_custom_command(TARGET gow3_uwp POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "${GOW3_LAYOUT}/Assets" "${GOW3_LAYOUT}/ThirdParty" "${GOW3_LAYOUT}/Patches"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_ROOT}/patches/CUSA01623.xml" "${GOW3_LAYOUT}/Patches"
@@ -102,3 +137,5 @@ add_custom_command(TARGET gow3_uwp POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_ROOT}/LICENSE" "${GOW3_LAYOUT}/LICENSE.txt"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_LIST_DIR}/CREDITS.md" "${GOW3_LAYOUT}"
   COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_LIST_DIR}/AppxManifest.xml" "${GOW3_LAYOUT}")
+
+endif()
