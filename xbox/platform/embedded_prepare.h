@@ -11,9 +11,25 @@ enum Gow3PrepareStatus {
     GOW3_PREPARE_OK = 0,
     GOW3_PREPARE_INVALID_ARGUMENT = 1,
     GOW3_PREPARE_STORAGE_ERROR = 2,
-    GOW3_PREPARE_FAILED = 3
+    GOW3_PREPARE_FAILED = 3,
+    GOW3_PREPARE_RENDERER_UNAVAILABLE = 4
 };
 int gow3_uwp_prepare_selected_dump(const char *dump,const char *engine_root);
+// Host window ownership stays with Arara. Pass IUnknown* on its UI thread,
+// after its own swapchain is relinquished and before starting the renderer.
+int gow3_uwp_bind_host_window(void *unknown);
+// Caller must prove all guest, renderer and callback users are quiescent.
+int gow3_uwp_unbind_host_window_quiescent(void);
+// Validated boot arguments from the same builder as the standalone loader.
+// No environment changes or execution. Caller serializes against preparation
+// and owns the plan until all arguments are consumed by the future coordinator.
+typedef struct Gow3BootPlan Gow3BootPlan;
+int gow3_uwp_prepare_boot_plan(const char *dump,const char *engine_root,
+    const char *resolution,Gow3BootPlan **out);
+unsigned gow3_uwp_boot_plan_argc(const Gow3BootPlan *plan);
+const char *gow3_uwp_boot_plan_argument(const Gow3BootPlan *plan,unsigned index);
+const char *gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan *plan);
+void gow3_uwp_destroy_boot_plan(Gow3BootPlan *plan);
 #ifdef __cplusplus
 }
 #endif

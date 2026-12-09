@@ -118,17 +118,62 @@ extern "C" uint64_t gow3_uwp_app_memory_limit() {
     return memory_limit_override ? std::min(memory_limit_override,actual) : actual;
 }
 static winrt::agile_ref<winrt::Windows::UI::Core::CoreWindow> core_window;
+static std::mutex core_window_mutex;
+static bool core_window_bound=false;
+static bool host_window_bound=false;
 static std::atomic<bool> window_closed{false};
 #ifdef GOW3_BUILD_GRAPHICS
 #include "../graphics/present_bridge.h"
 #include "input.h"
+#ifdef GOW3_LINK_RENDERER
+#include "../../gpu/spartanportgpu.h"
+#endif
 extern "C" IUnknown* gow3_uwp_core_window() {
+    std::lock_guard<std::mutex> guard(core_window_mutex);
+    if(!core_window_bound) return nullptr;
     auto window=core_window.get();
     void* result=nullptr;
     winrt::copy_to_abi(window,result);
     return reinterpret_cast<IUnknown*>(result);
 }
 #endif
+
+// The host binds its existing CoreWindow on the UI thread. This does not
+// activate another view, register navigation events or run the guest.
+extern "C" int gow3_uwp_bind_host_window(void* unknown) {
+#if defined(GOW3_BUILD_GRAPHICS) && defined(GOW3_LINK_RENDERER)
+    if(!unknown) return 0;
+    try {
+        winrt::com_ptr<IUnknown> source;
+        source.copy_from(static_cast<IUnknown*>(unknown));
+        auto window=source.as<winrt::Windows::UI::Core::CoreWindow>();
+        if(!window.Dispatcher().HasThreadAccess()) return 0;
+        auto reference=winrt::agile_ref(window);
+        std::lock_guard<std::mutex> guard(core_window_mutex);
+        if(core_window_bound||!spartanportgpu_enable_embedded_window()) return 0;
+        core_window=std::move(reference);
+        core_window_bound=host_window_bound=true;
+        return 1;
+    } catch(...) { return 0; }
+#else
+    (void)unknown;
+    return 0;
+#endif
+}
+
+// Only the session coordinator may call this, after all renderer, guest
+// and UI callback producers have stopped and the native surface is released.
+extern "C" int gow3_uwp_unbind_host_window_quiescent() {
+#if defined(GOW3_BUILD_GRAPHICS) && defined(GOW3_LINK_RENDERER)
+    std::lock_guard<std::mutex> guard(core_window_mutex);
+    if(!host_window_bound||!spartanportgpu_release_window_wrapper()) return 0;
+    core_window={};
+    core_window_bound=host_window_bound=false;
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 // The normal program exit would run static destructors and DLL teardown while the game's threads
 // still run, and during gameplay that hung for minutes with the last frame on screen.
@@ -518,6 +563,82 @@ extern "C" int gow3_uwp_prepare_selected_dump(const char *dump,const char *engin
     } catch(...) { return GOW3_PREPARE_FAILED; }
 }
 
+// Both entry points use exactly the same prepared files and loader flags.
+struct Gow3BootPlan {
+    std::vector<std::string> arguments;
+    std::string resolution;
+    std::string direct_memory;
+};
+
+static bool known_resolution(const std::string& name) {
+    for(const char* candidate:Gow3Prepare::Resolutions)
+        if(name==candidate) return true;
+    return false;
+}
+
+static std::unique_ptr<Gow3BootPlan> make_boot_plan(const std::string& dump,
+    const std::string& prepared,const std::string& user,std::string resolution,
+    const std::string& mode,bool allow_fallback) {
+    std::map<std::string,std::string> direct_memory;
+    std::ifstream file(winrt::to_hstring(prepared+"\\resolutions.txt").c_str());
+    for(std::string name,megabytes;file>>name>>megabytes;) {
+        if(!known_resolution(name)||megabytes.empty()||
+           !std::all_of(megabytes.begin(),megabytes.end(),[](char c){return c>='0'&&c<='9';})) continue;
+        try {
+            if(std::stoul(megabytes)>0) direct_memory[name]=megabytes;
+        } catch(...) {}
+    }
+    if(!known_resolution(resolution)||!direct_memory.count(resolution)) {
+        if(!allow_fallback||!direct_memory.count("720p")) return {};
+        std::printf("UWP graphics: no patches prepared for %s, 720p instead\n",resolution.c_str());
+        resolution="720p";
+    }
+    auto plan=std::make_unique<Gow3BootPlan>();
+    plan->resolution=resolution;
+    plan->direct_memory=direct_memory.at(resolution);
+    plan->arguments={"gow3-uwp",prepared+"\\boot-linked.bin"};
+#ifdef GOW3_LINK_RENDERER
+    if(mode!="boot") plan->arguments.push_back("--cpu-only");
+#else
+    plan->arguments.push_back("--cpu-only");
+#endif
+    plan->arguments.insert(plan->arguments.end(),{"--app0",dump,"--user",user,
+        "--content-profile",prepared+"\\content.bin","--patches",prepared+"\\patches-"+resolution+".bin"});
+    if(mode=="imports") plan->arguments.push_back("--check-imports");
+    return plan;
+}
+
+extern "C" int gow3_uwp_prepare_boot_plan(const char* dump,const char* engine_root,
+    const char* resolution,Gow3BootPlan** out) {
+    if(!out) return GOW3_PREPARE_INVALID_ARGUMENT;
+    *out=nullptr;
+    if(!dump||!*dump||!engine_root||!*engine_root||!resolution||!known_resolution(resolution))
+        return GOW3_PREPARE_INVALID_ARGUMENT;
+#ifndef GOW3_LINK_RENDERER
+    return GOW3_PREPARE_RENDERER_UNAVAILABLE;
+#else
+    try {
+        const int result=gow3_uwp_prepare_selected_dump(dump,engine_root);
+        if(result!=GOW3_PREPARE_OK) return result;
+        const std::string root(engine_root);
+        auto plan=make_boot_plan(dump,root+"\\Prepared",root+"\\user",resolution,"boot",false);
+        if(!plan) return GOW3_PREPARE_FAILED;
+        *out=plan.release();
+        return GOW3_PREPARE_OK;
+    } catch(...) { return GOW3_PREPARE_FAILED; }
+#endif
+}
+extern "C" unsigned gow3_uwp_boot_plan_argc(const Gow3BootPlan* plan) {
+    return plan?static_cast<unsigned>(plan->arguments.size()):0;
+}
+extern "C" const char* gow3_uwp_boot_plan_argument(const Gow3BootPlan* plan,unsigned index) {
+    return plan&&index<plan->arguments.size()?plan->arguments[index].c_str():nullptr;
+}
+extern "C" const char* gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan* plan) {
+    return plan?plan->direct_memory.c_str():nullptr;
+}
+extern "C" void gow3_uwp_destroy_boot_plan(Gow3BootPlan* plan) { delete plan; }
+
 static void loader() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     auto local=winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path();
@@ -692,8 +813,6 @@ static void loader() {
     }
     std::string prepared=winrt::to_string(local)+"\\Prepared";
     if(!prepare_game(dump,prepared,player,mode=="prepare")||mode=="prepare") { finished=true; return; }
-    std::string boot=prepared+"\\boot-linked.bin";
-    std::string content=prepared+"\\content.bin";
     _putenv_s("SPARTAN_CONFIG",(user+"\\graphics.cfg").c_str());
     _putenv_s("SPARTAN_PAD_FILE",(winrt::to_string(local)+"\\controls.txt").c_str());
     _putenv_s("SPARTAN_CAPTURE_TRIGGER",(winrt::to_string(local)+"\\capture.txt").c_str());
@@ -733,24 +852,17 @@ static void loader() {
         {"SPARTAN_DEFERRED_READBACK","deferred_readback","1"},{"SPARTAN_STALE_READBACK","stale_readback","1"}};
     for(auto const& entry:passed) if(!std::getenv(entry.variable)) _putenv_s(entry.variable,setting(entry.key,entry.fallback).c_str());
     _putenv_s("SPARTAN_GLYPHS","xbox");  // the menu names the Xbox controller's buttons
-    std::map<std::string,std::string> direct_memory;  // resolutions.txt: the prepared resolutions and their memory
-    {
-        std::ifstream file(winrt::to_hstring(prepared+"\\resolutions.txt").c_str());
-        for(std::string name,megabytes;file>>name>>megabytes;) direct_memory[name]=megabytes;
-    }
     std::string resolution=setting("render_resolution","720p");
     if(const char* forced=std::getenv("SPARTAN_UWP_RENDER_RES")) resolution=forced;
-    if(!direct_memory.count(resolution)) {
-        std::printf("UWP graphics: no patches prepared for %s, 720p instead\n",resolution.c_str());
-        resolution="720p";
-    }
-    std::string patches=prepared+"\\patches-"+resolution+".bin";
-    _putenv_s("SPARTAN_DMEM_MB",direct_memory[resolution].c_str());
+    auto plan=make_boot_plan(dump,prepared,user,resolution,mode,true);
+    if(!plan) { stop("Prepared graphics configuration is missing or invalid.",player); finished=true; return; }
+    resolution=plan->resolution;
+    _putenv_s("SPARTAN_DMEM_MB",plan->direct_memory.c_str());
     if(mode=="boot") runtime_memory_start_paging();
     _putenv_s("SPARTAN_ENGINE_FPS","60");
     _putenv_s("SPARTAN_VBLANK_HZ","60");
     std::printf("UWP graphics patches: %s, %s MiB virtual direct pool, 60 Hz engine\n",resolution.c_str(),
-        direct_memory[resolution].c_str());
+        plan->direct_memory.c_str());
     std::printf("UWP renderer: draw pipe %s, record thread %s, async shaders %s, pipeline cache %s\n",
         std::getenv("SPARTAN_DRAW_PIPE"),std::getenv("SPARTAN_VK_RECORD_THREAD"),
         std::getenv("SPARTAN_ASYNC_SHADERS"),std::getenv("SPARTAN_PIPELINE_CACHE"));
@@ -760,20 +872,14 @@ static void loader() {
         std::getenv("SPARTAN_PIPELINE_BINARIES"),std::getenv("SPARTAN_STREAM_MEMORY"),
         std::getenv("SPARTAN_DEFERRED_READBACK"),std::getenv("SPARTAN_STALE_READBACK"));
     std::puts("Running the existing loader and runtime with native UWP audio output.");
-    std::vector<std::string> arguments={"gow3-uwp",boot};
-#ifdef GOW3_LINK_RENDERER
-    if(mode!="boot") arguments.push_back("--cpu-only");
-#else
-    arguments.push_back("--cpu-only");
-#endif
-    arguments.insert(arguments.end(),{"--app0",dump,"--user",user,"--content-profile",content,"--patches",patches});
-    if(mode=="imports") arguments.push_back("--check-imports");
     std::vector<char*> args;
-    for(auto& argument:arguments) args.push_back(argument.data());
-    int result=gow3_probe_main(static_cast<int>(args.size()),args.data());
+    for(auto& argument:plan->arguments) args.push_back(argument.data());
+    args.push_back(nullptr);
+    int result=gow3_probe_main(static_cast<int>(plan->arguments.size()),args.data());
     std::printf("Loader returned %d\n",result); finished=true;
 }
 
+#ifndef GOW3_EMBEDDED_HOST
 struct View : winrt::implements<View,winrt::Windows::ApplicationModel::Core::IFrameworkView> {
     winrt::Windows::UI::Core::CoreWindow window{nullptr};
     void Initialize(winrt::Windows::ApplicationModel::Core::CoreApplicationView const& app) {
@@ -808,7 +914,9 @@ struct View : winrt::implements<View,winrt::Windows::ApplicationModel::Core::IFr
             if(gow3_uwp_dialog_key(uint32_t(event.VirtualKey()),0,0)) event.Handled(true);
         });
 #endif
+        std::lock_guard<std::mutex> guard(core_window_mutex);
         core_window=winrt::agile_ref(value);
+        core_window_bound=true;
     }
     void Load(winrt::hstring const&) {}
     void Run() {
@@ -887,3 +995,4 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
     winrt::Windows::ApplicationModel::Core::CoreApplication::Run(winrt::make<ViewSource>());
     return 0;
 }
+#endif // GOW3_EMBEDDED_HOST

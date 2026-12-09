@@ -122,6 +122,7 @@ Presenter::Presenter(vk::PhysicalDevice physical,vk::Device device,vk::Queue que
     desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount=2;
     desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD; desc.Scaling=DXGI_SCALING_STRETCH;
     ComPtr<IUnknown> window; window.Attach(gow3_uwp_core_window());
+    if(!window) throw std::runtime_error("No CoreWindow bound to the UWP presenter");
     ComPtr<IDXGISwapChain1> chain;
     Check(factory->CreateSwapChainForCoreWindow(p.native_queue.Get(),window.Get(),&desc,nullptr,&chain),"Create CoreWindow swapchain");
     Check(chain.As(&p.swapchain),"Query CoreWindow swapchain");
