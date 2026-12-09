@@ -52,7 +52,18 @@ static void loader_report_hook(void) {
 }
 int vulkan_smoke(void);
 
-static _Noreturn void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+#ifdef GOW3_EMBEDDED_HOST
+/* Loader-owned C frames only. Never unwind through an arbitrary guest or
+ * C++ callback. Disarmed before the first native module initializer. */
+static _Thread_local spartanport_jmp_buf *bootstrap_recovery;
+#endif
+static _Noreturn void fail(const char *message) {
+    fprintf(stderr, "ERROR: %s\n", message);
+#ifdef GOW3_EMBEDDED_HOST
+    if (bootstrap_recovery) spartanport_longjmp(*bootstrap_recovery,1);
+#endif
+    exit(1);
+}
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
     if (fread(b, 1, 8, f) != 8) fail("truncated boot file");
@@ -943,7 +954,9 @@ static int cpu_supported(char *missing, size_t size) {
     return 1;
 }
 
-#ifdef GOW3_UWP
+#ifdef GOW3_EMBEDDED_HOST
+static int probe_run(int argc, char **argv) {
+#elif defined(GOW3_UWP)
 int gow3_probe_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
@@ -990,7 +1003,11 @@ int main(int argc, char **argv) {
      * independently. Xbox guest-memory mapping is the next milestone. */
     puts("UWP milestone: large guest-pool reservation deferred until first guest allocation");
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    if (!runtime_thread_try_tcb_offset(NULL)) return 21;
+#else
     runtime_thread_tcb_offset();
+#endif
 #endif
     int cpu_only = 0, strict_imports = 0, check_imports = 0;
     unsigned timeout_seconds = 10;
@@ -1102,7 +1119,11 @@ int main(int argc, char **argv) {
     import_count = read64(f);
     uint64_t capabilities = memcmp(magic, "G3PROBE1", 8) ? read64(f) : 0;
     if (capabilities & ~UINT64_C(1)) fail("unknown runtime capabilities");
+#ifdef GOW3_EMBEDDED_HOST
+    if (!runtime_start_checked(strict_imports ? 0 : capabilities)) return 1;
+#else
     runtime_start(strict_imports ? 0 : capabilities);
+#endif
     if (!size || size > 512*1024*1024 || entry >= size || !ns || ns > 64 || nr > 1000000 || import_count > 100000)
         fail("boot file limits exceeded");
     int multi=!memcmp(magic,"G3PROBE5",8);
@@ -1262,7 +1283,11 @@ int main(int argc, char **argv) {
         }
         printf("Imports: %" PRIu64 " missing\n",missing);
         fflush(NULL);
+#ifdef GOW3_EMBEDDED_HOST
+        return missing ? 1 : 0; /* coordinator must still drain GPU workers */
+#else
         _exit(missing ? 1 : 0); /* no destructors: GPU threads are running */
+#endif
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     if (gpu_enabled) install_orb_multiplier(segments, ns, size);
@@ -1280,7 +1305,11 @@ int main(int argc, char **argv) {
         if (r.unsupported_needed) {
             printf("STOP: this CPU lacks %s and %u sites use encodings the rewrite cannot emulate\n", missing, r.unsupported_needed);
             fflush(NULL);
+#ifdef GOW3_EMBEDDED_HOST
+            return 20;
+#else
             _exit(20); /* no destructors: GPU threads are running */
+#endif
         }
         if (isa_sets == 0xffffffffu) printf("ISA: forced rewrite of all %u sites (SPARTAN_ISA_REWRITE=1), %u skipped\n", r.rewritten, r.skipped);
         else printf("ISA: CPU lacks %s: %u sites rewritten (%u jmp, %u relocated, %u int3), %u skipped\n",
@@ -1309,7 +1338,12 @@ int main(int argc, char **argv) {
                 runtime_set_module_tls(modules[m].tls_module,image+modules[m].tls_address,modules[m].tls_filesz,modules[m].tls_memsz);
         }
         runtime_set_main_tls(image+main_tls[0],main_tls[1],main_tls[2],main_tls[3]);
+#ifdef GOW3_EMBEDDED_HOST
+        if (!runtime_thread_attach_main_checked()) return 21;
+        bootstrap_recovery=NULL;
+#else
         runtime_thread_attach_main();
+#endif
         runtime_set_procparam(image+procparam);
         /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
         for (uint64_t m=0;m<module_count;++m) {
@@ -1317,10 +1351,20 @@ int main(int argc, char **argv) {
             typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
             int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
             printf("Module %" PRIu64 " initializer returned %d\n",m,result);
-            if (result) fail("module initializer failed");
+            if (result) {
+#ifdef GOW3_EMBEDDED_HOST
+                fprintf(stderr,"ERROR: module initializer failed (%d)\n",result);
+                return 20;
+#else
+                fail("module initializer failed");
+#endif
+            }
         }
     }
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
+#ifdef GOW3_EMBEDDED_HOST
+    bootstrap_recovery=NULL;
+#endif
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
 #ifdef _WIN32
@@ -1339,12 +1383,29 @@ int main(int argc, char **argv) {
      * threads can still be alive. Never grant permission to restore the UI. */
     runtime_thread_close_guest_admission();
     if (native_libc) runtime_thread_keys_cleanup();
-    if (!runtime_thread_detach_host_current()) return 22;
     return 20;
 #else
     fail("entry unexpectedly returned");
 #endif
 }
+
+#ifdef GOW3_EMBEDDED_HOST
+/* Single dedicated C worker, not the host UI thread. This boundary catches
+ * explicit loader bootstrap failures only. Neither guest exit nor a host
+ * stop request may jump here while native/HLE code is executing. */
+int gow3_probe_main(int argc,char **argv) {
+    if (bootstrap_recovery || loader_released || argc<2 || !argv) return 20;
+    spartanport_jmp_buf recovery;
+    bootstrap_recovery=&recovery;
+    int result;
+    if (spartanport_setjmp(recovery)==0) result=probe_run(argc,argv);
+    else result=1;
+    bootstrap_recovery=NULL;
+    runtime_thread_close_guest_admission();
+    if (!runtime_thread_detach_host_current()) return 22;
+    return result;
+}
+#endif
 
 #ifdef GOW3_UWP
 /* External hard precondition: main worker returned, no guest callbacks,

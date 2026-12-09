@@ -59,21 +59,26 @@ static ABI void *guest_tls_get_addr(const uint64_t *index) {
     return *block+index[1];
 }
 
-void runtime_start(uint64_t flags) {
+int runtime_start_checked(uint64_t flags) {
     capabilities = flags;
-    if (!(flags & 1)) return;
+    if (!(flags & 1)) return 1;
 #ifdef _WIN32
     unsigned int halves[2];
-    if (rand_s(&halves[0]) || rand_s(&halves[1])) { fputs("Cannot initialize stack canary\n", stderr); exit(1); }
+    if (rand_s(&halves[0]) || rand_s(&halves[1])) { fputs("Cannot initialize stack canary\n", stderr); return 0; }
     memcpy(&stack_canary, halves, sizeof(stack_canary));
 #else
     FILE *random = fopen("/dev/urandom", "rb");
     if (!random || fread(&stack_canary, sizeof(stack_canary), 1, random) != 1) {
-        fputs("Cannot initialize stack canary\n", stderr); exit(1);
+        if (random) fclose(random);
+        fputs("Cannot initialize stack canary\n", stderr); return 0;
     }
     fclose(random);
 #endif
     stack_canary &= ~UINT64_C(255);
+    return 1;
+}
+void runtime_start(uint64_t flags) {
+    if (!runtime_start_checked(flags)) exit(1);
 }
 static void (*report_hook)(void); /* loader extras (ISA site counts) */
 void runtime_report(void) {

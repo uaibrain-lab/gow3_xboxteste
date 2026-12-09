@@ -18,6 +18,7 @@ void runtime_restart(void);
 #define ABI __attribute__((sysv_abi))
 typedef void (ABI *GuestCallback)(void);
 void runtime_start(uint64_t capabilities);
+int runtime_start_checked(uint64_t capabilities);
 uintptr_t runtime_resolve(const char *name, int is_data);
 void runtime_report(void);
 /* Called at the end of runtime_report (the loader adds its own counters). */
@@ -66,6 +67,8 @@ void runtime_thread_drain_status(RuntimeThreadDrainStatus *out);
 int runtime_thread_release_exit_tracking(void);
 /* On the owning callback thread, after its last guest call. No destructors. */
 int runtime_thread_detach_host_current(void);
+int runtime_thread_try_tcb_offset(uint32_t *offset);
+int runtime_thread_attach_main_checked(void);
 /* After all guest/HLE/diagnostic users are quiescent, closes native handles,
  * joins unreaped joinable threads, frees TCBs/attrs and releases the TLS slot.
  * Do not call release_exit_tracking first. Terminal until full reset exists. */

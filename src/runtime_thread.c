@@ -132,30 +132,48 @@ static uint64_t tls_offset(void) { return (tls_memsz+tls_align-1)&~(tls_align-1)
 #ifdef _WIN32
 /* TEB TlsSlots[64] start at gs:0x1480; slots 64+ live elsewhere and cannot be used. */
 static DWORD tls_slot=TLS_OUT_OF_INDEXES;
-uint32_t runtime_thread_tcb_offset(void) {
+int runtime_thread_try_tcb_offset(uint32_t *offset) {
     if (tls_slot==TLS_OUT_OF_INDEXES) {
-        tls_slot=TlsAlloc();
-        if (tls_slot>=64) { fprintf(stderr,"STOP: no TEB TLS slot below 64 (got %lu)\n",tls_slot); exit(21); }
+        DWORD candidate=TlsAlloc();
+        if (candidate>=64) {
+            fprintf(stderr,"STOP: no TEB TLS slot below 64 (got %lu)\n",candidate);
+            if (candidate!=TLS_OUT_OF_INDEXES) TlsFree(candidate);
+            return 0;
+        }
+        tls_slot=candidate;
     }
-    return 0x1480+8*(uint32_t)tls_slot;
+    if (offset) *offset=0x1480+8*(uint32_t)tls_slot;
+    return 1;
 }
-static void set_gs(void *base) {
-    runtime_thread_tcb_offset();
-    if (!TlsSetValue(tls_slot,base)) { fprintf(stderr,"STOP: TlsSetValue failed (%lu)\n",GetLastError()); exit(21); }
+uint32_t runtime_thread_tcb_offset(void) {
+    uint32_t offset;
+    if (!runtime_thread_try_tcb_offset(&offset)) exit(21);
+    return offset;
+}
+static int set_gs(void *base) {
+    if (!runtime_thread_try_tcb_offset(NULL)) return 0;
+    if (!TlsSetValue(tls_slot,base)) {
+        fprintf(stderr,"STOP: TlsSetValue failed (%lu)\n",GetLastError());
+        return 0;
+    }
+    return 1;
 }
 #define tls_block_alloc(size) _aligned_malloc(size,64)
 #else
-static void set_gs(void *base) {
-    if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); exit(21); }
+static int set_gs(void *base) {
+    if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) {
+        perror("STOP: arch_prctl(ARCH_SET_GS)"); return 0;
+    }
+    return 1;
 }
 #define tls_block_alloc(size) aligned_alloc(64,size)
 #endif
 /* Build TCB/static TLS for the calling host thread and point GS at it. */
-static void attach(GuestThread *t) {
+static int attach_checked(GuestThread *t) {
     uint64_t offset=tls_offset();
     size_t total=offset+256;
     unsigned char *block=tls_block_alloc((total+63)&~(size_t)63);
-    if (!block) { fputs("Cannot allocate guest TLS\n",stderr); exit(1); }
+    if (!block) { fputs("Cannot allocate guest TLS\n",stderr); return 0; }
     memset(block,0,total);
     if (tls_filesz) memcpy(block,tls_template,tls_filesz);
     uint64_t *tcb=(uint64_t *)(block+offset);
@@ -163,9 +181,20 @@ static void attach(GuestThread *t) {
     tcb[0]=(uint64_t)(uintptr_t)tcb;         /* tcb_self */
     tcb[1]=(uint64_t)(uintptr_t)dtv;         /* tcb_dtv (static module only) */
     tcb[2]=(uint64_t)(uintptr_t)t;           /* tcb_thread */
+    if (!set_gs(tcb)) {
+#ifdef _WIN32
+        _aligned_free(block);
+#else
+        free(block);
+#endif
+        return 0;
+    }
     t->tls_block=block; t->tcb=tcb;
-    set_gs(tcb);
     current=t;
+    return 1;
+}
+static void attach(GuestThread *t) {
+    if (!attach_checked(t)) exit(21);
 }
 static GuestThread *new_thread(void) {
     GuestThread *t=calloc(1,sizeof(*t));
@@ -198,6 +227,20 @@ void runtime_thread_attach_main(void) {
     snprintf(t->name,sizeof(t->name),"main");
     set_host_name(t->name);
 }
+#ifdef GOW3_UWP
+/* Only dedicated loader worker, before native module initialization. */
+int runtime_thread_attach_main_checked(void) {
+    if (current) return 0;
+    GuestThread *t=new_thread();
+    if (!t) return 0;
+    t->host=pthread_self(); t->host_owned=1;
+    snprintf(t->name,sizeof(t->name),"main");
+    if (!attach_checked(t)) { free(t); return 0; }
+    publish(t);
+    set_host_name(t->name);
+    return 1;
+}
+#endif
 #ifdef GOW3_UWP
 /* Host-owned guest callers must invoke this on their own thread, outside all
  * guest frames and after their final guest callback. No guest destructors are
