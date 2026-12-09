@@ -11,15 +11,36 @@
 typedef struct { int type; } GuestAttr;
 /* Linked libc marks its heap mutex at guest offset 0x20. Guest fields must not
  * overlap the host pthread object, whose size and layout vary by platform. */
-typedef struct {
+typedef struct GuestMutex {
     unsigned char guest_reserved[0x20];
     uint32_t libc_flags;
     pthread_mutex_t native;
     void *owner;   /* the guest thread holding it, for the thread report (runtime_wait_report) */
     char name[32];
+#ifdef GOW3_EMBEDDED_HOST
+    struct GuestMutex *next;
+    unsigned leases;
+#endif
 } GuestMutex;
 _Static_assert(offsetof(GuestMutex,libc_flags)==0x20,"Guest libc mutex flags offset");
 static size_t created, locks, unlocks;
+#ifdef GOW3_EMBEDDED_HOST
+static pthread_mutex_t sync_registry_lock=PTHREAD_MUTEX_INITIALIZER;
+static GuestMutex *mutex_registry;
+static void register_mutex(GuestMutex *m) {
+    pthread_mutex_lock(&sync_registry_lock);
+    m->next=mutex_registry;
+    mutex_registry=m;
+    pthread_mutex_unlock(&sync_registry_lock);
+}
+static void unregister_mutex(GuestMutex *m) {
+    pthread_mutex_lock(&sync_registry_lock);
+    GuestMutex **at=&mutex_registry;
+    while(*at && *at!=m) at=&(*at)->next;
+    if(*at) *at=m->next;
+    pthread_mutex_unlock(&sync_registry_lock);
+}
+#endif
 
 #ifdef GOW3_EMBEDDED_HOST
 /* Bounded native waits preserve pthread ownership and original absolute
@@ -89,6 +110,9 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     pthread_mutexattr_destroy(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
     if (name) snprintf(mutex->name, sizeof(mutex->name), "%s", name);
+#ifdef GOW3_EMBEDDED_HOST
+    register_mutex(mutex);
+#endif
     *out = mutex; ++created; return 0;
 }
 /* Waits that block are noted for the thread report; the owner is the thread that got the lock last. */
@@ -112,7 +136,12 @@ static int lock_noting(GuestMutex *m, const struct timespec *end, uintptr_t call
 #endif
         runtime_wait_end();
     }
-    if (!e) m->owner = runtime_thread_self();
+    if (!e) {
+#ifdef GOW3_EMBEDDED_HOST
+        __atomic_add_fetch(&m->leases,1,__ATOMIC_RELAXED);
+#endif
+        m->owner = runtime_thread_self();
+    }
     return e;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
@@ -146,7 +175,12 @@ static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) { ++locks; (*mutex)->owner = runtime_thread_self(); }
+    if (!e) {
+#ifdef GOW3_EMBEDDED_HOST
+        __atomic_add_fetch(&(*mutex)->leases,1,__ATOMIC_RELAXED);
+#endif
+        ++locks; (*mutex)->owner = runtime_thread_self();
+    }
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
@@ -156,14 +190,24 @@ static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     (*mutex)->owner = NULL;
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
     if (e) (*mutex)->owner = owner;
-    if (!e) ++unlocks;
+    if (!e) {
+#ifdef GOW3_EMBEDDED_HOST
+        __atomic_sub_fetch(&(*mutex)->leases,1,__ATOMIC_RELAXED);
+#endif
+        ++unlocks;
+    }
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return 0;
     int e = pthread_mutex_destroy(&(*mutex)->native);
-    if (!e) { free(*mutex); *mutex = (GuestMutex *)(uintptr_t)2; }
+    if (!e) {
+#ifdef GOW3_EMBEDDED_HOST
+        unregister_mutex(*mutex);
+#endif
+        free(*mutex); *mutex = (GuestMutex *)(uintptr_t)2;
+    }
     return orbis_error(e);
 }
 static int deadline_after(struct timespec *end, uint64_t usec) {
@@ -185,7 +229,30 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
-typedef struct { pthread_cond_t native; char name[32]; } GuestCond;
+typedef struct GuestCond {
+    pthread_cond_t native;
+    char name[32];
+#ifdef GOW3_EMBEDDED_HOST
+    struct GuestCond *next;
+    unsigned waiters;
+#endif
+} GuestCond;
+#ifdef GOW3_EMBEDDED_HOST
+static GuestCond *cond_registry;
+static void register_cond(GuestCond *c) {
+    pthread_mutex_lock(&sync_registry_lock);
+    c->next=cond_registry;
+    cond_registry=c;
+    pthread_mutex_unlock(&sync_registry_lock);
+}
+static void unregister_cond(GuestCond *c) {
+    pthread_mutex_lock(&sync_registry_lock);
+    GuestCond **at=&cond_registry;
+    while(*at && *at!=c) at=&(*at)->next;
+    if(*at) *at=c->next;
+    pthread_mutex_unlock(&sync_registry_lock);
+}
+#endif
 static size_t conds, waits, wakeups;
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr;
@@ -195,6 +262,9 @@ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     int e = pthread_cond_init(&c->native, NULL);
     if (e) { free(c); return orbis_error(e); }
     if (name) snprintf(c->name, sizeof(c->name), "%s", name);
+#ifdef GOW3_EMBEDDED_HOST
+    register_cond(c);
+#endif
     *out = c; ++conds; return 0;
 }
 /* The mutex is free while the thread waits; the report names the condition and that mutex. */
@@ -204,6 +274,9 @@ static int cond_wait_noting(GuestCond *c, GuestMutex *m, const struct timespec *
     runtime_wait_begin(end ? "condition (timed)" : "condition", object, c, NULL, caller);
     m->owner = NULL;
 #ifdef GOW3_EMBEDDED_HOST
+    /* Keep the mutex lease through cond_wait, which reacquires the native
+     * mutex before returning, even when the stop request cancels the wait. */
+    __atomic_add_fetch(&c->waiters,1,__ATOMIC_RELAXED);
     int e;
     for (;;) {
         struct timespec slice;
@@ -214,6 +287,9 @@ static int cond_wait_noting(GuestCond *c, GuestMutex *m, const struct timespec *
     }
 #else
     const int e = end ? pthread_cond_timedwait(&c->native, &m->native, end) : pthread_cond_wait(&c->native, &m->native);
+#endif
+#ifdef GOW3_EMBEDDED_HOST
+    __atomic_sub_fetch(&c->waiters,1,__ATOMIC_RELAXED);
 #endif
     m->owner = runtime_thread_self();
     runtime_wait_end();
@@ -236,7 +312,12 @@ static ABI int32_t cond_destroy(GuestCond **cond) {
     if (!cond) return orbis_error(EINVAL);
     if ((uintptr_t)*cond < 2) return 0;
     int e = pthread_cond_destroy(&(*cond)->native);
-    if (!e) { free(*cond); *cond = NULL; }
+    if (!e) {
+#ifdef GOW3_EMBEDDED_HOST
+        unregister_cond(*cond);
+#endif
+        free(*cond); *cond = NULL;
+    }
     return orbis_error(e);
 }
 static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
@@ -300,6 +381,42 @@ static ABI int32_t condattr_destroy(void **attr) {
     if (!attr || !*attr) return (int32_t)0x80020016;
     free(*attr); *attr=NULL; return 0;
 }
+#ifdef GOW3_EMBEDDED_HOST
+/* The coordinator proves all native and HLE callers have stopped before
+ * invoking this. Never destroy a held mutex or a condition with waiters.
+ * Keep a failed native object registered for an explicit retry. */
+int runtime_mutex_release_quiescent(void) {
+    if(!runtime_guest_stop_requested()) return 0;
+    pthread_mutex_lock(&sync_registry_lock);
+    for(GuestMutex *m=mutex_registry;m;m=m->next)
+        if(__atomic_load_n(&m->leases,__ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&sync_registry_lock); return 0;
+        }
+    for(GuestCond *c=cond_registry;c;c=c->next)
+        if(__atomic_load_n(&c->waiters,__ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&sync_registry_lock); return 0;
+        }
+    while(cond_registry) {
+        GuestCond *c=cond_registry;
+        if(pthread_cond_destroy(&c->native)) {
+            pthread_mutex_unlock(&sync_registry_lock); return 0;
+        }
+        cond_registry=c->next;
+        free(c);
+    }
+    while(mutex_registry) {
+        GuestMutex *m=mutex_registry;
+        if(pthread_mutex_destroy(&m->native)) {
+            pthread_mutex_unlock(&sync_registry_lock); return 0;
+        }
+        mutex_registry=m->next;
+        free(m);
+    }
+    created=locks=unlocks=conds=waits=wakeups=0;
+    pthread_mutex_unlock(&sync_registry_lock);
+    return 1;
+}
+#endif
 uintptr_t runtime_mutex_resolve(const char *name) {
     if (!strcmp(name,"m5-2bsNfv7s#libkernel")) return (uintptr_t)condattr_init;
     if (!strcmp(name,"waPcxYiR3WA#libkernel")) return (uintptr_t)condattr_destroy;

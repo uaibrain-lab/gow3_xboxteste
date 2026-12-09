@@ -194,6 +194,24 @@ static ABI int32_t rw_destroy(Rwlock **handle) {
     }
     pthread_mutex_unlock(&registry_lock); return error(e);
 }
+#ifdef GOW3_EMBEDDED_HOST
+/* Reconcile the isolated rwlock teardown with the shared stop flag. */
+int runtime_rwlock_release_quiescent(void) {
+    pthread_mutex_lock(&registry_lock);
+    if(!runtime_guest_stop_requested()) { pthread_mutex_unlock(&registry_lock); return 0; }
+    for(Rwlock *r=registry;r;r=r->next)
+        if(r->inflight || r->holders) { pthread_mutex_unlock(&registry_lock); return 0; }
+    while(registry) {
+        Rwlock *r=registry;
+        if(pthread_rwlock_destroy(&r->native)) { pthread_mutex_unlock(&registry_lock); return 0; }
+        registry=r->next;
+        free(r);
+    }
+    created=reads=writes=unlocks=0;
+    pthread_mutex_unlock(&registry_lock);
+    return 1;
+}
+#endif
 uintptr_t runtime_rwlock_resolve(const char *name) {
     if (!strcmp(name,"6ULAa0fq4jA#libkernel")) return (uintptr_t)rw_init;
     if (!strcmp(name,"BB+kb08Tl9A#libkernel")) return (uintptr_t)rw_destroy;
