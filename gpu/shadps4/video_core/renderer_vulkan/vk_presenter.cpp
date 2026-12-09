@@ -480,6 +480,9 @@ bool Presenter::ReleaseHostSurface() {
         if(!draw_scheduler.RetireHostCallbacks() ||
            !present_scheduler.RetireHostCallbacks() ||
            !flip_scheduler.RetireHostCallbacks()) return false;
+#ifdef GOW3_EMBEDDED_HOST
+        SpartanOverlay::ShutdownQuiescent();
+#endif
         if(!swapchain.ReleaseHostSurface()) return false;
         GpuProfiler::Shutdown();
         host_surface_released=true;

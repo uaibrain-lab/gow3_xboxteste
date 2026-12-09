@@ -24,6 +24,10 @@ namespace SpartanOverlay {
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count);
 /// Before Init: keep only guest-required dialogs; the host owns menu UI.
 bool UseHostMenu();
+#ifdef GOW3_EMBEDDED_HOST
+/// After all GPU submissions and dialog producers stop; before Vulkan device destruction.
+void ShutdownQuiescent();
+#endif
 
 /// Window thread, for every SDL event: true when the menu consumed it.
 bool HandleEvent(const SDL_Event& event);

@@ -64,7 +64,20 @@ namespace SpartanOverlay {
 namespace {
 
 std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
-bool initialized = false;
+std::atomic<bool> initialized{false};
+ImGuiContext* overlay_context=nullptr;
+// The host may own a different ImGui context. Motor callers serialize with
+// imgui_mutex; the host must relinquish ImGui rendering during the session.
+struct ScopedOverlayContext {
+    ImGuiContext* previous;
+    explicit ScopedOverlayContext(ImGuiContext* target,
+                                  ImGuiContext* prior=ImGui::GetCurrentContext()) : previous(prior) {
+        ImGui::SetCurrentContext(target);
+    }
+    ~ScopedOverlayContext() { ImGui::SetCurrentContext(previous); }
+    ScopedOverlayContext(const ScopedOverlayContext&)=delete;
+    ScopedOverlayContext& operator=(const ScopedOverlayContext&)=delete;
+};
 std::atomic<bool> menu_open{false};
 // Set before the renderer is initialized; the host owns all launcher UI.
 std::atomic<bool> host_owns_menu{false};
@@ -80,7 +93,7 @@ std::atomic<s64> notice_until{0}; // steady_clock milliseconds
 bool dirty = false; // settings changed while open: saved on close
 int requested_tab = -1; // switch on the next frame (L1/R1, Q/E, menu opened)
 // The game's text dialog (SetTextEntry), guarded by imgui_mutex.
-bool text_entry_active = false;
+std::atomic<bool> text_entry_active{false};
 std::string text_entry_prompt, text_entry_text;
 // The game's save list (sceSaveDataDialog): a choice made with the arrows/D-pad.
 std::atomic<bool> choice_active{false};
@@ -1001,7 +1014,9 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         return;
     }
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    auto* previous=ImGui::GetCurrentContext();
+    overlay_context=ImGui::CreateContext();
+    ScopedOverlayContext context(overlay_context,previous);
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr; // window positions are not kept
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
@@ -1042,7 +1057,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         &loader);
     if(!functions_loaded) {
         std::puts("Overlay: required functions unavailable, disabled");
-        ImGui::DestroyContext();return;
+        ImGui::DestroyContext(overlay_context); overlay_context=nullptr; return;
     }
 
     const VkFormat color_format = static_cast<VkFormat>(format);
@@ -1065,7 +1080,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     };
     if (!ImGui_ImplVulkan_Init(&info)) {
         std::printf("Overlay: ImGui Vulkan backend init failed\n");
-        ImGui::DestroyContext();
+        ImGui::DestroyContext(overlay_context); overlay_context=nullptr;
         return;
     }
     overlay_instance = &instance;
@@ -1074,11 +1089,49 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         "Overlay: guest dialogs ready (host owns menu)" : "Overlay: menu ready (Insert or R3+L2)");
 }
 
+#ifdef GOW3_EMBEDDED_HOST
+// Last scheduler submissions and all input/dialog producers have retired.
+// Destroy device resources while the presenter's Vulkan device still exists.
+void ShutdownQuiescent() {
+    std::scoped_lock lock{imgui_mutex};
+    if (overlay_context) {
+        auto* previous=ImGui::GetCurrentContext();
+        ScopedOverlayContext context(overlay_context,previous==overlay_context ? nullptr : previous);
+        if (initialized) ImGui_ImplVulkan_Shutdown();
+        for (auto* texture : choice_textures) if(texture) {
+            ImGui::UnregisterUserTexture(texture); IM_DELETE(texture);
+        }
+        for (auto* texture : choice_retired) if(texture) {
+            ImGui::UnregisterUserTexture(texture); IM_DELETE(texture);
+        }
+        ImGui::DestroyContext(overlay_context);
+        overlay_context=nullptr;
+    }
+    choice_textures.clear(); choice_retired.clear(); choice_pictures.clear();
+    choice_items.clear(); choice_title.clear(); choice_index=0;
+    choice_active=false; choice_retiring=false; choice_result=-2;
+    text_entry_active=false; text_entry_prompt.clear(); text_entry_text.clear();
+    loading=false; loading_label.clear(); loading_done=loading_total=0;
+    background_done=background_total=0;
+    {
+        std::scoped_lock notice_lock{notice_mutex};
+        notice_text.clear(); notice_until=0;
+    }
+    menu_open=false; r3_down=l2_down=dirty=false; requested_tab=-1;
+    base_scale=1.0f; last_present={}; frame_ms_avg=0.0f;
+    overlay_instance=nullptr;
+    initialized=false;
+}
+#endif
+
 void UpdateTextInput(SDL_Window* window) {
     bool want = false;
     {
         std::scoped_lock lock{imgui_mutex};
-        want = initialized && menu_open && ImGui::GetIO().WantTextInput;
+        if(initialized && overlay_context) {
+            ScopedOverlayContext context(overlay_context);
+            want = menu_open && ImGui::GetIO().WantTextInput;
+        }
     }
     if (want != SDL_TextInputActive(window)) {
         if (want) {
@@ -1161,9 +1214,10 @@ bool HandleChoiceEvent(const SDL_Event& event) {
 
 bool HandleEvent(const SDL_Event& event) {
     std::scoped_lock lock{imgui_mutex};
-    if (!initialized) {
+    if (!initialized || !overlay_context) {
         return false;
     }
+    ScopedOverlayContext context(overlay_context);
     if (choice_active && !menu_open) {
         return HandleChoiceEvent(event);
     }
@@ -1360,11 +1414,13 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     if (ms > 0.0f && ms < 1000.0f) {
         frame_ms_avg = frame_ms_avg == 0.0f ? ms : frame_ms_avg * 0.95f + ms * 0.05f;
     }
-    ConfirmRestart();
+    if (!host_owns_menu.load(std::memory_order_acquire)) ConfirmRestart();
     if (!Visible()) {
         return;
     }
     std::scoped_lock lock{imgui_mutex};
+    if (!initialized || !overlay_context) return;
+    ScopedOverlayContext context(overlay_context);
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(extent.width), float(extent.height));
     io.DeltaTime = ms > 0.0f && ms < 1000.0f ? ms / 1000.0f : 1.0f / 60.0f;
