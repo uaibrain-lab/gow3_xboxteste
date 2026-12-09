@@ -71,9 +71,40 @@ public:
         }
         cv.notify_all();
         for (auto& thread : threads) {
-            thread.join();
+            if(thread.joinable()) thread.join();
         }
     }
+#ifdef GOW3_EMBEDDED_HOST
+    // External precondition: all submitters have stopped and flushed their
+    // thread-local batches. Pending deferred work still needs the live GPU.
+    bool IdleQuiescent() {
+        std::scoped_lock lk{mutex};
+        return !current && pending==0 && async_tasks.empty() && deferred.empty() &&
+               epochs.size()==1 && epochs.front().pending==0 &&
+               epochs.front().callbacks.empty() && !draining;
+    }
+    bool StopQuiescent() {
+        if(in_copy_thread) return false;
+        {
+            std::scoped_lock lk{mutex};
+            if(current || pending || !async_tasks.empty() || !deferred.empty() ||
+               epochs.size()!=1 || epochs.front().pending ||
+               !epochs.front().callbacks.empty() || draining) return false;
+            for(auto& thread:threads)
+                if(thread.joinable() && thread.get_id()==std::this_thread::get_id()) return false;
+            stop=true;
+        }
+        cv.notify_all();
+        for(auto& thread:threads) {
+            if(thread.joinable()) {
+                try { thread.join(); }
+                catch(...) { return false; }
+            }
+        }
+        threads.clear();
+        return true;
+    }
+#endif
 
     bool Enabled() const {
         return !threads.empty();
@@ -324,8 +355,14 @@ private:
     bool draining = false;
 };
 
+#ifdef GOW3_EMBEDDED_HOST
+std::atomic<Pool*> live_pool{nullptr};
+#endif
 Pool& GetPool() {
     static Pool pool;
+#ifdef GOW3_EMBEDDED_HOST
+    live_pool.store(&pool,std::memory_order_release);
+#endif
     return pool;
 }
 
@@ -336,6 +373,19 @@ struct Batch {
 thread_local Batch batch;
 
 } // namespace
+
+#ifdef GOW3_EMBEDDED_HOST
+bool IdleQuiescent() {
+    if(!batch.items.empty()) return false;
+    auto* pool=live_pool.load(std::memory_order_acquire);
+    return !pool || pool->IdleQuiescent();
+}
+bool StopQuiescent() {
+    if(!batch.items.empty()) return false;
+    auto* pool=live_pool.load(std::memory_order_acquire);
+    return !pool || pool->StopQuiescent();
+}
+#endif
 
 unsigned long long Yields() {
     return yields.load(std::memory_order_relaxed);

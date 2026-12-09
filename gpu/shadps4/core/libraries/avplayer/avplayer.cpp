@@ -239,6 +239,10 @@ s32 PS4_SYSV_ABI sceAvPlayerStop(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    // Avoid a decoder or callback synchronously waiting for itself.
+    if(Kernel::Thread::InWorker()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     // spartanport: guest code calls this and cannot unwind a C++ exception.
     try {
         return handle->Stop();

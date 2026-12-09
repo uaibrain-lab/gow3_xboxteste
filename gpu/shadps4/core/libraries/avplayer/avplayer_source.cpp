@@ -324,9 +324,11 @@ bool AvPlayerSource::Stop() {
         return false;
     }
 
+#ifndef GOW3_EMBEDDED_HOST
     if (m_up_data_streamer) {
         m_up_data_streamer->Reset();
     }
+#endif
 
 #ifdef GOW3_EMBEDDED_HOST
     // Stop all producers before joining any. The demux worker no longer
@@ -337,6 +339,8 @@ bool AvPlayerSource::Stop() {
     m_demuxer_thread.Join();
     m_video_decoder_thread.Join();
     m_audio_decoder_thread.Join();
+    // Reset only after the demux worker has stopped touching file position.
+    if(m_up_data_streamer) m_up_data_streamer->Reset();
 #else
     m_video_decoder_thread.Stop();
     m_audio_decoder_thread.Stop();

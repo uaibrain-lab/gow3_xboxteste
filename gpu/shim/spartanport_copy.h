@@ -13,6 +13,12 @@ void ParallelFor(std::size_t count, const std::function<void(std::size_t)>& task
 
 /// True when ParallelFor would split work (more than one thread available).
 bool Enabled();
+#ifdef GOW3_EMBEDDED_HOST
+// Terminal pool shutdown after every producer has flushed its own batch.
+// False if any current, queued or deferred task/callback remains.
+bool IdleQuiescent();
+bool StopQuiescent();
+#endif
 
 /// Starts `task` on a copy thread now (inline when the pool is disabled). Tasks run in any
 /// order and concurrently.
