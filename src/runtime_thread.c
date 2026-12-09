@@ -548,6 +548,9 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     snprintf(t->name,sizeof(t->name),"%s",name ? name : "guest");
 #ifdef GOW3_UWP
     pthread_mutex_lock(&lock);
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) { pthread_mutex_unlock(&lock); free(t); return ERR(85); }
+#endif
     if (guest_admission_closed || thread_records_released) { pthread_mutex_unlock(&lock); free(t); return ERR(35); }
     ++pending_guest_creates;
     pthread_mutex_unlock(&lock);
@@ -765,12 +768,21 @@ int runtime_thread_reset_quiescent(void) {
            tls_slot==TLS_OUT_OF_INDEXES && !current;
     if(ok) {
         thread_records_released=0;
-        guest_admission_closed=0;
+        /* Keep admission closed until every other subsystem has rearmed. */
         created=joined_count=exited=0;
         __atomic_store_n(&guest_yields,0,__ATOMIC_RELAXED);
         __atomic_store_n(&guest_zero_sleeps,0,__ATOMIC_RELAXED);
         clock_gettime(CLOCK_MONOTONIC,&session_start);
     }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+int runtime_thread_reopen_quiescent(void) {
+    pthread_mutex_lock(&lock);
+    int ok=!thread_records_released && guest_admission_closed &&
+           !pending_guest_creates && !threads && !attributes &&
+           tls_slot==TLS_OUT_OF_INDEXES && !current && runtime_guest_stop_requested();
+    if(ok) guest_admission_closed=0;
     pthread_mutex_unlock(&lock);
     return ok;
 }

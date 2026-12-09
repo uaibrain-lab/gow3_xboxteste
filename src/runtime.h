@@ -74,11 +74,16 @@ void runtime_thread_close_guest_admission(void);
 /* Cooperative stop, not thread termination. Cleanup/unlock remain legal. */
 int runtime_request_guest_stop(void);
 int runtime_guest_stop_requested(void);
+void runtime_guest_stop_clear_quiescent(void);
 /* Reset the guest process epoch on its exclusive boot worker, before native calls. */
 int runtime_kernel_begin_session(void);
 int runtime_thread_all_drained(void);
 /* Only after complete release; no external callbacks or new starts. */
 int runtime_thread_reset_quiescent(void);
+/* Reset retains closed admission. The coordinator opens it as the last
+ * registry operation, then clears the shared stop flag. */
+int runtime_thread_reopen_quiescent(void);
+int gow3_probe_reset_loader_quiescent(void);
 /* Caller must prove every runtime/HLE caller quiescent first. */
 int runtime_mutex_release_quiescent(void);
 int runtime_rwlock_release_quiescent(void);

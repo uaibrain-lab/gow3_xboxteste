@@ -11,6 +11,11 @@ int runtime_request_guest_stop(void) {
     runtime_thread_close_guest_admission();
     return runtime_sema_request_stop();
 }
+/* The coordinator serializes all callers and publishes Idle only after
+ * every rearm stage and guest-admission operation succeeded. */
+void runtime_guest_stop_clear_quiescent(void) {
+    __atomic_store_n(&guest_stop_requested,0,__ATOMIC_RELEASE);
+}
 #endif
 #include "gpu/spartanportgpu.h"
 #include <stdio.h>

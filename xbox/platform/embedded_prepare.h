@@ -37,7 +37,7 @@ void gow3_uwp_destroy_boot_plan(Gow3BootPlan *plan);
 // On failure retry restore before allowing another engine session.
 int gow3_uwp_apply_boot_environment(const Gow3BootPlan *plan);
 int gow3_uwp_restore_boot_environment_quiescent(void);
-/* One-shot real loader worker. Run only on dedicated MTA with bound host window;
+/* Real loader worker. Run only on dedicated MTA with bound host window;
  * return means worker returned, not that guest threads or GPU are released.
  * Do not dispatch from the library before complete teardown/reset is available. */
 int gow3_uwp_run_prepared_plan(Gow3BootPlan *plan,int *loader_status);
@@ -46,8 +46,8 @@ int gow3_uwp_request_guest_stop(void);
 /* The release coordinator reports the first unfinished real resource stage.
  * Requires main worker joined, no external HLE/host callbacks or diagnostic
  * submissions, and every external copy producer flushed. Run off UI thread.
- * Success is terminal teardown only; restart and launcher dispatch remain
- * disabled until the engine's remaining globals can be reset safely. */
+ * Success means all release stages completed; rearm is separate. Host dispatch
+ * must remain disabled until the full execution/stop contract is validated. */
 enum Gow3ReleaseStage {
     GOW3_RELEASE_GUEST_DRAIN=0,
     GOW3_RELEASE_WINDOW_PUMP,
@@ -70,6 +70,19 @@ enum Gow3ReleaseStage {
     GOW3_RELEASE_COMPLETE
 };
 int gow3_uwp_release_session_quiescent(unsigned *pending_stage);
+/* Exclusive coordinator only after successful release. No external calls,
+ * new window binding or boot preparation during a partially completed rearm.
+ * Success resets the implemented subsystems; it is not hardware validation. */
+enum Gow3RearmStage {
+    GOW3_REARM_LOADER=0,
+    GOW3_REARM_MEMORY,
+    GOW3_REARM_DIAGNOSTICS,
+    GOW3_REARM_THREADS,
+    GOW3_REARM_SEMAPHORES,
+    GOW3_REARM_ADMISSION,
+    GOW3_REARM_COMPLETE
+};
+int gow3_uwp_rearm_session_quiescent(unsigned *pending_stage);
 #ifdef __cplusplus
 }
 #endif

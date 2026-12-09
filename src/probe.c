@@ -1471,4 +1471,17 @@ int gow3_probe_release_loader_quiescent(void) {
     loader_released=1;
     return 1;
 }
+#ifdef GOW3_EMBEDDED_HOST
+/* Re-arm only a completely released loader. Guest execution is still
+ * forbidden by the coordinator's shared stop and admission gates. */
+int gow3_probe_reset_loader_quiescent(void) {
+    if (!runtime_guest_stop_requested() || !loader_released || loader_veh ||
+        image || names || isa_table || loader_map_count || loader_heap_count ||
+        import_count || module_count || entered_game || gpu_enabled || bootstrap_recovery) return 0;
+    for (size_t i=0;i<sizeof(loader_files)/sizeof(loader_files[0]);++i)
+        if (loader_files[i]) return 0;
+    loader_released=0;
+    return 1;
+}
+#endif
 #endif

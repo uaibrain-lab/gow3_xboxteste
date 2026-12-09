@@ -59,6 +59,9 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
     if (!s) return ERR(12);
     pthread_mutex_lock(&lock);
 #ifdef GOW3_UWP
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) { pthread_mutex_unlock(&lock); free(s); return ERR(85); }
+#endif
     if (sema_stop_requested) { pthread_mutex_unlock(&lock); free(s); return ERR(85); }
 #endif
     if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
@@ -76,6 +79,9 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
     if (!s) result=ERR(3);
     else if (need<=0 || need>s->maximum) result=ERR(22);
 #ifdef GOW3_UWP
+#ifdef GOW3_EMBEDDED_HOST
+    else if (runtime_guest_stop_requested()) result=ERR(85);
+#endif
     else if (sema_stop_requested) result=ERR(85);
 #endif
     else if (s->count>=need) { s->count-=need; ++acquired; }

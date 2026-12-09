@@ -123,6 +123,16 @@ static std::mutex core_window_mutex;
 static bool core_window_bound=false;
 static bool host_window_bound=false;
 static std::atomic<bool> window_closed{false};
+#ifdef GOW3_EMBEDDED_HOST
+namespace {
+std::mutex embedded_run_mutex;
+enum class EmbeddedRunState { Idle, Starting, Running, Returned, Failed, ReleasePending, ReleasedTerminal, RearmPending };
+std::mutex embedded_release_mutex;
+unsigned embedded_release_stage=GOW3_RELEASE_GUEST_DRAIN;
+unsigned embedded_rearm_stage=GOW3_REARM_LOADER;
+EmbeddedRunState embedded_run_state=EmbeddedRunState::Idle;
+}
+#endif
 #ifdef GOW3_BUILD_GRAPHICS
 #include "../graphics/present_bridge.h"
 #include "input.h"
@@ -150,6 +160,10 @@ extern "C" int gow3_uwp_bind_host_window(void* unknown) {
         auto window=source.as<winrt::Windows::UI::Core::CoreWindow>();
         if(!window.Dispatcher().HasThreadAccess()) return 0;
         auto reference=winrt::agile_ref(window);
+#ifdef GOW3_EMBEDDED_HOST
+        std::lock_guard<std::mutex> run_guard(embedded_run_mutex);
+        if(embedded_run_state!=EmbeddedRunState::Idle) return 0;
+#endif
         std::lock_guard<std::mutex> guard(core_window_mutex);
         if(core_window_bound||!spartanportgpu_enable_embedded_window()) return 0;
         core_window=std::move(reference);
@@ -773,6 +787,13 @@ extern "C" int gow3_uwp_restore_boot_environment_quiescent() {
 #ifdef GOW3_EMBEDDED_HOST
 extern "C" int runtime_request_guest_stop(void);
 extern "C" int runtime_guest_stop_requested(void);
+extern "C" void runtime_guest_stop_clear_quiescent(void);
+extern "C" int gow3_probe_reset_loader_quiescent(void);
+extern "C" int runtime_memory_reset_guest_windows_quiescent(void);
+extern "C" int runtime_memory_reset_toggle_watcher(void);
+extern "C" int runtime_sema_reset_quiescent(void);
+extern "C" int runtime_thread_reset_quiescent(void);
+extern "C" int runtime_thread_reopen_quiescent(void);
 extern "C" int runtime_thread_all_drained(void);
 extern "C" int gow3_avplayer_quiescent(void);
 extern "C" int runtime_memory_stop_toggle_watcher(void);
@@ -790,24 +811,16 @@ extern "C" int runtime_sema_release_quiescent(void);
 extern "C" int gow3_probe_release_loader_quiescent(void);
 extern "C" int runtime_memory_release_guest_windows_quiescent(void);
 extern "C" int runtime_memory_reset_low_cursor_quiescent(void);
-namespace {
-std::mutex embedded_run_mutex;
-enum class EmbeddedRunState { Idle, Starting, Running, Returned, Failed, ReleasePending, ReleasedTerminal };
-std::mutex embedded_release_mutex;
-unsigned embedded_release_stage=GOW3_RELEASE_GUEST_DRAIN;
-EmbeddedRunState embedded_run_state=EmbeddedRunState::Idle;
-}
+
 // Dedicated MTA worker only. The coordinator owns the plan and window.
 // A returned worker is NOT permission to restore the library.
 extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status) {
     if(!plan||!loader_status||plan->arguments.empty()) return 0;
     {
-        std::lock_guard<std::mutex> guard(core_window_mutex);
-        if(!host_window_bound) return 0;
-    }
-    {
         std::lock_guard<std::mutex> guard(embedded_run_mutex);
         if(embedded_run_state!=EmbeddedRunState::Idle || runtime_guest_stop_requested()) return 0;
+        std::lock_guard<std::mutex> window_guard(core_window_mutex);
+        if(!host_window_bound) return 0;
         embedded_run_state=EmbeddedRunState::Starting;
     }
     if(!gow3_uwp_apply_boot_environment(plan)) {
@@ -846,7 +859,8 @@ extern "C" int gow3_uwp_request_guest_stop() {
     std::lock_guard<std::mutex> guard(embedded_run_mutex);
     if(embedded_run_state==EmbeddedRunState::Idle ||
        embedded_run_state==EmbeddedRunState::ReleasePending ||
-       embedded_run_state==EmbeddedRunState::ReleasedTerminal) return 0;
+       embedded_run_state==EmbeddedRunState::ReleasedTerminal ||
+       embedded_run_state==EmbeddedRunState::RearmPending) return 0;
     return runtime_request_guest_stop();
 }
 
@@ -928,7 +942,51 @@ extern "C" int gow3_uwp_release_session_quiescent(unsigned* pending_stage) {
         std::lock_guard<std::mutex> guard(embedded_run_mutex);
         embedded_run_state=EmbeddedRunState::ReleasedTerminal;
         if(pending_stage) *pending_stage=GOW3_RELEASE_COMPLETE;
-        return 1; // Terminal release, NOT permission to run another session.
+        return 1; // Release is complete. A separate rearm is required.
+    } catch(...) { return 0; }
+}
+
+// Internal rearm of released components. A stage is advanced only once;
+// a failure leaves the host in RearmPending with no new window or guest
+// dispatch possible. This is not a substitute for end-to-end Xbox testing.
+extern "C" int gow3_uwp_rearm_session_quiescent(unsigned* pending_stage) {
+    std::unique_lock<std::mutex> lifecycle(embedded_release_mutex,std::try_to_lock);
+    if(!lifecycle.owns_lock()) return 0;
+    std::lock_guard<std::mutex> guard(embedded_run_mutex);
+    if(embedded_run_state!=EmbeddedRunState::ReleasedTerminal &&
+       embedded_run_state!=EmbeddedRunState::RearmPending) return 0;
+    if(embedded_release_stage!=GOW3_RELEASE_COMPLETE || !runtime_guest_stop_requested()) return 0;
+    {
+        std::lock_guard<std::mutex> window_guard(core_window_mutex);
+        if(core_window_bound || host_window_bound) return 0;
+    }
+    {
+        std::lock_guard<std::mutex> env_guard(environment_mutex);
+        if(environment_active || !environment_entries.empty()) return 0;
+    }
+    embedded_run_state=EmbeddedRunState::RearmPending;
+    try {
+        while(embedded_rearm_stage<GOW3_REARM_COMPLETE) {
+            if(pending_stage) *pending_stage=embedded_rearm_stage;
+            bool ok=false;
+            switch(embedded_rearm_stage) {
+            case GOW3_REARM_LOADER: ok=gow3_probe_reset_loader_quiescent()!=0; break;
+            case GOW3_REARM_MEMORY: ok=runtime_memory_reset_guest_windows_quiescent()!=0; break;
+            case GOW3_REARM_DIAGNOSTICS: ok=runtime_memory_reset_toggle_watcher()==0; break;
+            case GOW3_REARM_THREADS: ok=runtime_thread_reset_quiescent()!=0; break;
+            case GOW3_REARM_SEMAPHORES: ok=runtime_sema_reset_quiescent()!=0; break;
+            case GOW3_REARM_ADMISSION: ok=runtime_thread_reopen_quiescent()!=0; break;
+            default: return 0;
+            }
+            if(!ok) return 0;
+            ++embedded_rearm_stage;
+        }
+        runtime_guest_stop_clear_quiescent();
+        embedded_release_stage=GOW3_RELEASE_GUEST_DRAIN;
+        embedded_rearm_stage=GOW3_REARM_LOADER;
+        embedded_run_state=EmbeddedRunState::Idle;
+        if(pending_stage) *pending_stage=GOW3_REARM_COMPLETE;
+        return 1;
     } catch(...) { return 0; }
 }
 #endif
