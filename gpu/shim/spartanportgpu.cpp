@@ -62,6 +62,7 @@ void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, Ru
 void runtime_report(void);
 #ifdef GOW3_EMBEDDED_HOST
 int runtime_memory_clear_gpu_hooks_quiescent(void);
+int runtime_request_guest_stop(void);
 #endif
 }
 
@@ -217,6 +218,8 @@ bool g_embedded_window;
 bool g_graphics_workers_stopped;
 #ifdef GOW3_EMBEDDED_HOST
 bool g_renderer_released=false;
+bool g_window_failed=false;
+bool g_renderer_construction_uncertain=false;
 #endif
 std::atomic<bool> g_window_stop{false};
 #endif
@@ -252,12 +255,17 @@ static void StartProfileWriter() {
 #endif
 
 extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!config || !g_embedded_window) return 1;
+    bool constructing_renderer=false;
+    try {
+#endif
     // UWP reads its private settings after CRT initialization. Refresh diagnostics before
     // creating renderer threads; the startup environment alone can miss those overrides.
     const char* frame_stats = std::getenv("SPARTAN_FRAME_STATS");
     SpartanStats::enabled = frame_stats && frame_stats[0] == '1';
     SpartanSettings::Load();
-#ifdef SPARTAN_PGO_GENERATE
+#if defined(SPARTAN_PGO_GENERATE) && !defined(GOW3_EMBEDDED_HOST)
     StartProfileWriter();
 #endif
     g_sdk_version = config->sdk_version;
@@ -281,6 +289,9 @@ extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
 #else
     g_window_thread = std::thread([title, width, height] {
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+        try {
+#endif
         Common::SetCurrentThreadName("spartanport:window");
         auto* window = new Frontend::WindowSDL(width, height, title.c_str());
         {
@@ -303,6 +314,17 @@ extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
         runtime_report();
         std::fflush(stdout);
         std::_Exit(0);
+#ifdef GOW3_EMBEDDED_HOST
+        } catch (...) {
+            {
+                std::scoped_lock lock{g_window_mutex};
+                g_window_failed=true;
+            }
+            g_window_cv.notify_all();
+            runtime_request_guest_stop();
+            // Do not throw out of a native thread and terminate the host.
+        }
+#endif
     });
 #ifdef GOW3_UWP
     if (!embedded) g_window_thread.detach();
@@ -311,13 +333,34 @@ extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
 #endif
     {
         std::unique_lock lock{g_window_mutex};
+#ifdef GOW3_EMBEDDED_HOST
+        g_window_cv.wait(lock, [] { return g_window_ready || g_window_failed; });
+        if(g_window_failed) return 1;
+#else
         g_window_cv.wait(lock, [] { return g_window_ready; });
+#endif
     }
     Core::Loader::SymbolsResolver resolver;
     // GnmDriver creates the presenter that the VideoOut present thread uses.
+#ifdef GOW3_EMBEDDED_HOST
+    constructing_renderer=true;
+#endif
     Libraries::GnmDriver::RegisterLib(&resolver);
     Libraries::VideoOut::RegisterLib(&resolver);
+#ifdef GOW3_EMBEDDED_HOST
+    constructing_renderer=false;
+#endif
     return 0;
+#ifdef GOW3_EMBEDDED_HOST
+    } catch (...) {
+        // A partially constructed presenter can have published callbacks
+        // not owned by the final presenter pointer. Fail closed rather than
+        // allowing reuse of a potentially dangling GPU registry.
+        if(constructing_renderer) g_renderer_construction_uncertain=true;
+        runtime_request_guest_stop();
+        return 1;
+    }
+#endif
 }
 
 #ifdef GOW3_UWP
@@ -331,6 +374,8 @@ extern "C" int spartanportgpu_enable_embedded_window(void) {
     g_graphics_workers_stopped=false;
 #ifdef GOW3_EMBEDDED_HOST
     g_renderer_released=false;
+    g_window_failed=false;
+    g_renderer_construction_uncertain=false;
 #endif
     return 1;
 }
@@ -377,6 +422,7 @@ extern "C" int spartanportgpu_release_host_surface(void) {
 // backing and the window alive until Vulkan objects have been destroyed.
 extern "C" int spartanportgpu_release_renderer_quiescent(void) {
     if(g_renderer_released) return 1;
+    if(g_renderer_construction_uncertain) return 0;
     if(!g_embedded_window || !g_graphics_workers_stopped || g_window_thread.joinable()) return 0;
     if(!spartanportgpu_release_host_surface()) return 0;
     if(!runtime_memory_clear_gpu_hooks_quiescent()) return 0;
@@ -401,6 +447,9 @@ extern "C" int spartanportgpu_release_window_wrapper(void) {
     delete g_window;
     g_window=nullptr;
     g_window_ready=false;
+#ifdef GOW3_EMBEDDED_HOST
+    g_window_failed=false;
+#endif
     return 1;
 }
 #endif
@@ -411,6 +460,17 @@ extern "C" void spartanportgpu_register_kernel(void) {
     Libraries::Kernel::RegisterEventQueue(&resolver);
     Libraries::AvPlayer::RegisterLib(&resolver);
 }
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int spartanportgpu_register_kernel_checked(void) {
+    try {
+        spartanportgpu_register_kernel();
+        return 1;
+    } catch (...) {
+        runtime_request_guest_stop();
+        return 0;
+    }
+}
+#endif
 
 extern "C" uintptr_t spartanportgpu_resolve(const char* scoped_nid) {
     const char* hash = std::strchr(scoped_nid, '#');

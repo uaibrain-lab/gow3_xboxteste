@@ -1087,7 +1087,11 @@ int main(int argc, char **argv) {
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
             runtime_savedata_configure(id);
     }
+#ifdef GOW3_EMBEDDED_HOST
+    if (!spartanportgpu_register_kernel_checked()) return 20;
+#else
     spartanportgpu_register_kernel();
+#endif
 #ifdef _WIN32
     SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
 #ifdef GOW3_UWP

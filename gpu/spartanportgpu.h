@@ -16,6 +16,10 @@ typedef struct {
 } SpartanGpuConfig;
 /* Registers kernel event queues (needed with or without graphics). */
 void spartanportgpu_register_kernel(void);
+#ifdef GOW3_EMBEDDED_HOST
+/* Checked C boundary: no C++ initialization exception reaches the native loader. */
+int spartanportgpu_register_kernel_checked(void);
+#endif
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int spartanportgpu_init(const SpartanGpuConfig *config);
 #ifdef GOW3_UWP
