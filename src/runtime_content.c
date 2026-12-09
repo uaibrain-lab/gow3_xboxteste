@@ -24,6 +24,14 @@ static void require_provider(void) {
  * runtime, so loading one only tracks a reference count. AppContent (0xb4)
  * additionally requires the configured content profile. */
 static unsigned module_refs[0x10000];
+#ifdef GOW3_EMBEDDED_HOST
+/* No guest users remain. A new profile must be configured at the next boot. */
+void runtime_content_clear_quiescent(void) {
+    refs=initialized=configured=queries=lists=0;
+    memset(parameters,0,sizeof(parameters));
+    memset(module_refs,0,sizeof(module_refs));
+}
+#endif
 static ABI int32_t module_load(uint16_t id) {
     if (!id) return INVALID_ID;
     if (id==0xb4) require_provider();

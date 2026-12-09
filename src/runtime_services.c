@@ -544,6 +544,27 @@ static ABI int32_t mouse_close(int32_t handle) { (void)handle; return 0; }
 static ABI int32_t audio_in_open(void) { return AUDIO_IN_NOT_OPENED; }
 
 
+#ifdef GOW3_EMBEDDED_HOST
+/* Call after the window/dialog producers have stopped. Drop guest pointers
+ * without writing to a destroyed guest buffer or invoking guest callbacks. */
+void runtime_services_clear_quiescent(void) {
+    pthread_mutex_lock(&lock);
+    login_event_pending=1;
+    net_errno=0;
+    for (size_t i=0;i<sizeof(dialogs)/sizeof(dialogs[0]);++i) {
+        dialogs[i].initialized=dialogs[i].status=0;
+        dialogs[i].button=0;
+    }
+    memset(&save_dialog,0,sizeof(save_dialog));
+    memset(save_labels,0,sizeof(save_labels));
+    memset(save_icons,0,sizeof(save_icons));
+    memset(&ime,0,sizeof(ime));
+    playgo_handle=0;
+    playgo_chunks=-1;
+    pthread_mutex_unlock(&lock);
+}
+#endif
+
 static const RuntimeExport exports[]={
     {"sceUserServiceInitialize",user_initialize}, {"sceUserServiceTerminate",user_terminate},
     {"sceUserServiceGetInitialUser",user_initial}, {"sceUserServiceGetLoginUserIdList",user_list},

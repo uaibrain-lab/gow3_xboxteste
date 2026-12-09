@@ -459,6 +459,8 @@ static ABI int32_t ajm_finalize(uint32_t id) {
     if (!c) { pthread_mutex_unlock(&lock); return ERR_INVALID_CONTEXT; }
     for (int i=0;i<=MAX_INSTANCES;++i) instance_release(&c->instances[i]);
     free(c); contexts[id]=NULL;
+    for (int i=0;i<MAX_BATCHES;++i)
+        if (batches[i].used && batches[i].context==(int)id) memset(&batches[i],0,sizeof(batches[i]));
     pthread_mutex_unlock(&lock);
     return 0;
 }
@@ -545,18 +547,37 @@ static ABI int32_t ajm_batch_start(uint32_t id, unsigned char *buffer, uint32_t 
 static ABI int32_t ajm_batch_wait(uint32_t id, uint32_t batch, uint32_t timeout, BatchError *error) {
     (void)timeout; (void)error;
     pthread_mutex_lock(&lock);
-    int32_t r=!context(id) ? ERR_INVALID_CONTEXT : !batch || batch>MAX_BATCHES || !batches[batch-1].used ? ERR_INVALID_BATCH : 0;
+    int32_t r=!context(id) ? ERR_INVALID_CONTEXT : !batch || batch>MAX_BATCHES || !batches[batch-1].used || batches[batch-1].context!=(int)id ? ERR_INVALID_BATCH : 0;
     if (!r) { if (batches[batch-1].canceled) r=ERR_CANCELLED; batches[batch-1].used=0; }
     pthread_mutex_unlock(&lock);
     return r;
 }
 static ABI int32_t ajm_batch_cancel(uint32_t id, uint32_t batch) {
     pthread_mutex_lock(&lock);
-    int32_t r=!context(id) ? ERR_INVALID_CONTEXT : !batch || batch>MAX_BATCHES || !batches[batch-1].used ? ERR_INVALID_BATCH : 0;
+    int32_t r=!context(id) ? ERR_INVALID_CONTEXT : !batch || batch>MAX_BATCHES || !batches[batch-1].used || batches[batch-1].context!=(int)id ? ERR_INVALID_BATCH : 0;
     pthread_mutex_unlock(&lock);
     return r; /* already processed at submission: nothing to cancel */
 }
 static ABI int32_t ajm_error_dump(void) { return 0; }
+#ifdef GOW3_EMBEDDED_HOST
+/* Jobs run synchronously under lock. Only after callers and native audio
+ * workers have drained, release all decoder instances and completed batches. */
+int runtime_ajm_shutdown_quiescent(void) {
+    if (pthread_mutex_lock(&lock)) return 0;
+    for (unsigned i=1;i<=MAX_CONTEXTS;++i) {
+        Context *c=contexts[i];
+        if (!c) continue;
+        for (unsigned j=0;j<=MAX_INSTANCES;++j) instance_release(&c->instances[j]);
+        free(c);
+        contexts[i]=NULL;
+    }
+    memset(batches,0,sizeof(batches));
+    jobs_run=frames_decoded=batches_run=0;
+    trace_left=-1;
+    pthread_mutex_unlock(&lock);
+    return 1;
+}
+#endif
 static ABI int32_t ajm_memory_register(uint32_t id, void *p, uint64_t pages) { (void)p; (void)pages; return context(id) ? 0 : ERR_INVALID_CONTEXT; }
 
 static const RuntimeExport exports[]={

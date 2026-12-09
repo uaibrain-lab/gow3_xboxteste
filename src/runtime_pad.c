@@ -522,22 +522,26 @@ static struct { uint32_t buttons; int stick[4]; } injected={0,{-1,-1,-1,-1}};
 static int injection_available;
 static int replay_armed;      /* 1 while a SPARTAN_PAD_REPLAY recording plays, 2 once it ended */
 static uint64_t replay_start; /* 0: (re)start at the next sample */
+static const char *inject_path;
+static int inject_checked;
+static uint64_t inject_last_check;
+static struct timespec inject_mtime;
 static void read_inject(void) {
-    static const char *path; static int checked; static uint64_t last_check; static struct timespec mtime;
-    if (!checked) { path=getenv("SPARTAN_PAD_FILE"); checked=1; }
+    if (!inject_checked) { inject_path=getenv("SPARTAN_PAD_FILE"); inject_checked=1; }
+    const char *path=inject_path;
     if (!path || !*path) return;
     uint64_t now=now_us();
-    if (now-last_check<20000) return;
-    last_check=now;
+    if (now-inject_last_check<20000) return;
+    inject_last_check=now;
     struct stat st;
     if (stat(path,&st)!=0) return;
 #ifdef _WIN32
     /* Whole-second mtimes: the size tells two edits within a second apart. */
-    if (st.st_mtime==mtime.tv_sec && st.st_size==mtime.tv_nsec) return;
-    mtime=(struct timespec){st.st_mtime,(long)st.st_size};
+    if (st.st_mtime==inject_mtime.tv_sec && st.st_size==inject_mtime.tv_nsec) return;
+    inject_mtime=(struct timespec){st.st_mtime,(long)st.st_size};
 #else
-    if (st.st_mtim.tv_sec==mtime.tv_sec && st.st_mtim.tv_nsec==mtime.tv_nsec) return;
-    mtime=st.st_mtim;
+    if (st.st_mtim.tv_sec==inject_mtime.tv_sec && st.st_mtim.tv_nsec==inject_mtime.tv_nsec) return;
+    inject_mtime=st.st_mtim;
 #endif
     FILE *f=fopen(path,"r");
     if (!f) return;
@@ -563,9 +567,11 @@ typedef struct { uint32_t ms, buttons; uint8_t axes[4], l2, r2; } PadSample;
 static FILE *record_file;
 static uint64_t record_start;
 static PadSample record_last;
+static const char *record_path;
+static int record_checked, f9_was_down;
 static void record_sample(const PadData *d) {
-    static const char *path; static int checked, f9_was_down;
-    if (!checked) { path=getenv("SPARTAN_PAD_RECORD"); checked=1; }
+    if (!record_checked) { record_path=getenv("SPARTAN_PAD_RECORD"); record_checked=1; }
+    const char *path=record_path;
     if (!path || !*path || !sdl_ready) return;
     const bool *k=SDL_GetKeyboardState(NULL);
     const int f9=k && k[SDL_SCANCODE_F9];
@@ -591,18 +597,24 @@ static void record_sample(const PadData *d) {
     fflush(record_file);
 }
 static PadSample *replay; static size_t replay_count, replay_next;
+static int replay_loaded;
 static void replay_sample(PadData *d) {
     if (!replay_armed) return;
     if (!replay_start) {
-        static int loaded;
-        if (!loaded) {
-            loaded=1;
+        if (!replay_loaded) {
+            replay_loaded=1;
             const char *path=getenv("SPARTAN_PAD_REPLAY");
             FILE *f=path ? fopen(path,"r") : NULL;
             PadSample s; unsigned v[8]; size_t cap=0;
             while (f && fscanf(f,"%u %u %u %u %u %u %u %u",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7])==8) {
                 s=(PadSample){v[0],v[1],{(uint8_t)v[2],(uint8_t)v[3],(uint8_t)v[4],(uint8_t)v[5]},(uint8_t)v[6],(uint8_t)v[7]};
-                if (replay_count==cap && !(replay=realloc(replay,(cap=cap ? cap*2 : 1024)*sizeof(*replay)))) break;
+                if (replay_count==cap) {
+                    size_t next=cap ? cap*2 : 1024;
+                    if (next<cap || next>SIZE_MAX/sizeof(*replay)) break;
+                    PadSample *grown=realloc(replay,next*sizeof(*replay));
+                    if (!grown) break;
+                    replay=grown; cap=next;
+                }
                 replay[replay_count++]=s;
             }
             if (f) fclose(f);
@@ -668,11 +680,11 @@ static void apply_mouse_aim(PadData *d) {
 
 /* The pause key (touchpad right without L1, which is photo mode) lets go of the window's mouse
  * lock while the game's pause menu is up, and takes it back (gpu/shim/window.cpp). */
+static bool pause_key_held;
 static void note_pause_key(const PadData *d) {
-    static bool held;
     const bool pause=(d->buttons & CLICK_RIGHT) && !(d->buttons & BTN_L1);
-    if (pause && !held) spartanportgpu_mouse_pause_key();
-    held=pause;
+    if (pause && !pause_key_held) spartanportgpu_mouse_pause_key();
+    pause_key_held=pause;
 }
 
 /* One source for two buttons pressed in the same read (SPARTAN_KEY_MAP "rage=<key>", "grab=<key>"):
@@ -840,6 +852,43 @@ static ABI int32_t pad_light_bar(int32_t handle, const uint8_t *rgb) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     (void)rgb; return 0;
 }
+#ifdef GOW3_EMBEDDED_HOST
+/* UWP samples WinRT directly, not SDL video events. Call after guest and
+ * dialog/input producers have quiesced, before restoring the environment. */
+int runtime_pad_shutdown_quiescent(void) {
+    if (pthread_mutex_lock(&lock)) return 0;
+    gow3_uwp_vibration(0,0);
+    if (record_file) {
+        if (fflush(record_file)) { pthread_mutex_unlock(&lock); return 0; }
+        if (fclose(record_file)) fputs("Runtime: pad diagnostic recording close failed\n",stderr);
+        record_file=NULL;
+    }
+    free(replay); replay=NULL;
+    replay_count=replay_next=0;
+    replay_loaded=replay_armed=0; replay_start=0;
+    record_path=inject_path=NULL;
+    record_checked=inject_checked=f9_was_down=0;
+    record_start=inject_last_check=0;
+    memset(&record_last,0,sizeof(record_last));
+    memset(&inject_mtime,0,sizeof(inject_mtime));
+    injected.buttons=0;
+    for (int i=0;i<4;++i) injected.stick[i]=-1;
+    injection_available=0;
+    initialized=opened=sdl_ready=0;
+    reads=connected_count=0;
+    click.side=-1; click.pressed=click.released=0;
+    drop_wheel(); memset(wheel_pulse,0,sizeof(wheel_pulse));
+    memset(&aim,0,sizeof(aim));
+    memset(&qte,0,sizeof(qte));
+    memset(qte_sequences,0,sizeof(qte_sequences));
+    memset(&spartanport_qte,0,sizeof(spartanport_qte));
+    reset_dodge(); dodge.x=128; dodge.y=255;
+    pause_key_held=engine_fps_held=false;
+    engine_fps_hidden=hold_after_capture=0;
+    pthread_mutex_unlock(&lock);
+    return 1;
+}
+#endif
 static const RuntimeExport exports[]={
     {"scePadSetLightBar",pad_light_bar}, {"scePadResetLightBar",pad_ok_handle},
     {"scePadInit",pad_init}, {"scePadOpen",pad_open}, {"scePadClose",pad_close},

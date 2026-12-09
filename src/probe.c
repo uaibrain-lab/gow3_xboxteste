@@ -902,7 +902,12 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
  * released before the new process opens its own. */
 void runtime_restart(void) {
     fflush(NULL);
-#ifdef GOW3_UWP
+#ifdef GOW3_EMBEDDED_HOST
+    /* An embedded overlay must not terminate the launcher. Request cooperative
+     * stop; a later fully released session can apply the new settings. */
+    runtime_request_guest_stop();
+    return;
+#elif defined(GOW3_UWP)
     fputs("STOP: restart is not available in the UWP loader milestone\n",stderr);
     _exit(21);
 #elif defined(_WIN32)
@@ -1296,7 +1301,9 @@ int main(int argc, char **argv) {
     if (gpu_enabled) install_actor_watch(segments, ns, size);
     if (gpu_enabled) install_stat_multipliers(segments, ns, size);
     if (gpu_enabled) install_auto_qte_hooks(segments, ns, size, install_qte_hooks(segments, ns, size));
+#ifndef GOW3_EMBEDDED_HOST
     if (gpu_enabled && pause_menu && app0) install_menu_exit(segments, ns, size, pause_menu);
+#endif
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif

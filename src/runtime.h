@@ -78,6 +78,11 @@ int runtime_thread_reset_quiescent(void);
 /* Caller must prove every runtime/HLE caller quiescent first. */
 int runtime_mutex_release_quiescent(void);
 int runtime_rwlock_release_quiescent(void);
+/* Session HLE cleanup only after producers and guest calls have drained. */
+int runtime_ajm_shutdown_quiescent(void);
+int runtime_pad_shutdown_quiescent(void);
+void runtime_services_clear_quiescent(void);
+void runtime_content_clear_quiescent(void);
 #endif
 void runtime_thread_drain_status(RuntimeThreadDrainStatus *out);
 /* Terminal operation on tracking handles, not a full session reset. */

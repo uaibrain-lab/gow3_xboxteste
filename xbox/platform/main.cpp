@@ -778,6 +778,10 @@ extern "C" int gow3_avplayer_quiescent(void);
 extern "C" int runtime_memory_stop_toggle_watcher(void);
 extern "C" int runtime_memory_stop_paging(void);
 extern "C" int runtime_audio_shutdown_quiescent(void);
+extern "C" int runtime_ajm_shutdown_quiescent(void);
+extern "C" int runtime_pad_shutdown_quiescent(void);
+extern "C" void runtime_services_clear_quiescent(void);
+extern "C" void runtime_content_clear_quiescent(void);
 extern "C" int runtime_file_shutdown_quiescent(void);
 extern "C" int runtime_savedata_shutdown_quiescent(void);
 extern "C" int runtime_mutex_release_quiescent(void);
@@ -889,6 +893,13 @@ extern "C" int gow3_uwp_release_session_quiescent(unsigned* pending_stage) {
                 ok=spartanportgpu_release_kernel_queues_quiescent()!=0; break;
             case GOW3_RELEASE_AUDIO:
                 ok=runtime_audio_shutdown_quiescent()!=0; break;
+            case GOW3_RELEASE_HLE_STATE:
+                ok=runtime_ajm_shutdown_quiescent() && runtime_pad_shutdown_quiescent();
+                if(ok) {
+                    runtime_services_clear_quiescent();
+                    runtime_content_clear_quiescent();
+                }
+                break;
             case GOW3_RELEASE_FILES:
                 ok=runtime_file_shutdown_quiescent()!=0; break;
             case GOW3_RELEASE_SAVEDATA:
