@@ -95,6 +95,13 @@ void runtime_thread_attach_main(void);
 int32_t *runtime_errno(void);
 uintptr_t runtime_sema_resolve(const char *name);
 void runtime_sema_report(void);
+#ifdef GOW3_UWP
+/* Cancel pending/new waits using guest ECANCELED; does not stop threads. */
+int runtime_sema_request_stop(void);
+/* Only after all guest/HLE users have exited; reset after full teardown. */
+int runtime_sema_release_quiescent(void);
+int runtime_sema_reset_quiescent(void);
+#endif
 unsigned runtime_sema_waiters(uint32_t id);
 uintptr_t runtime_time_resolve(const char *name);
 void runtime_content_configure(const uint32_t values[5]);

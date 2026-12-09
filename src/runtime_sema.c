@@ -28,6 +28,10 @@ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static Sema *registry;
 static uint32_t next_id=1;
 static size_t created, deleted, acquired, signaled, timed_out;
+#ifdef GOW3_UWP
+static size_t active_waiters; /* includes waits on semaphores already deleted */
+static int sema_stop_requested;
+#endif
 static Sema *find(uint32_t id) {
     for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
     return NULL;
@@ -54,6 +58,9 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
     Sema *s=calloc(1,sizeof(*s));
     if (!s) return ERR(12);
     pthread_mutex_lock(&lock);
+#ifdef GOW3_UWP
+    if (sema_stop_requested) { pthread_mutex_unlock(&lock); free(s); return ERR(85); }
+#endif
     if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
     s->id=next_id++; s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
     snprintf(s->name,sizeof(s->name),"%s",name);
@@ -68,6 +75,9 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
     int32_t result=0;
     if (!s) result=ERR(3);
     else if (need<=0 || need>s->maximum) result=ERR(22);
+#ifdef GOW3_UWP
+    else if (sema_stop_requested) result=ERR(85);
+#endif
     else if (s->count>=need) { s->count-=need; ++acquired; }
     else if (!block) result=ERR(16);
     else if (timeout && !*timeout) { result=ERR(60); ++timed_out; }
@@ -84,6 +94,9 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
         Waiter **tail=&s->first;
         while (*tail) tail=&(*tail)->next;
         *tail=&w; ++s->active;
+#ifdef GOW3_UWP
+        ++active_waiters;
+#endif
         uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
         struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
         runtime_wait_begin(timeout ? "semaphore (timed)" : "semaphore",s->name,(const void *)(uintptr_t)s->id,NULL,caller);
@@ -104,6 +117,9 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
         }
         host_check(pthread_cond_destroy(&w.event));
         if (!--s->active && s->deleted) free(s);
+#ifdef GOW3_UWP
+        --active_waiters;
+#endif
     }
     pthread_mutex_unlock(&lock);
     return result;
@@ -163,6 +179,69 @@ static ABI int32_t sem_delete(uint32_t id) {
     pthread_mutex_unlock(&lock);
     return 0;
 }
+#ifdef GOW3_UWP
+/* Cooperative cancellation, using the same guest ECANCELED result (85)
+ * as sceKernelCancelSema. No tokens are invented and no native thread is
+ * forcibly stopped. Existing signal/delete/cancel remain usable so guest
+ * cleanup can finish. This alone does NOT prove that the guest has stopped. */
+int runtime_sema_request_stop(void) {
+    pthread_mutex_lock(&lock);
+    sema_stop_requested=1;
+    int ok=1;
+    for (Sema *s=registry;s;s=s->next) {
+        Waiter **link=&s->first;
+        while (*link) {
+            Waiter *w=*link;
+            /* With lock held, a successfully signaled waiter cannot observe
+             * its result until after done and the list are updated. */
+            if (pthread_cond_signal(&w->event)) {
+                ok=0;
+                link=&w->next;
+                continue;
+            }
+            *link=w->next;
+            w->result=ERR(85);
+            w->done=1;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+/* Caller must prove every guest and HLE producer has exited. In particular,
+ * active_waiters also tracks deleted objects until their final waiter returns. */
+int runtime_sema_release_quiescent(void) {
+    pthread_mutex_lock(&lock);
+    if (!sema_stop_requested || active_waiters) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    for (Sema *s=registry;s;s=s->next) {
+        if (s->active || s->first) { pthread_mutex_unlock(&lock); return 0; }
+    }
+    while (registry) {
+        Sema *s=registry;
+        registry=s->next;
+        free(s);
+        ++deleted;
+    }
+    pthread_mutex_unlock(&lock);
+    return 1;
+}
+
+/* Reopen only after full session teardown, never from a live guest. Keep
+ * monotonically increasing IDs to avoid aliasing stale semaphore handles. */
+int runtime_sema_reset_quiescent(void) {
+    pthread_mutex_lock(&lock);
+    int ok=sema_stop_requested && !registry && !active_waiters;
+    if (ok) {
+        sema_stop_requested=0;
+        created=deleted=acquired=signaled=timed_out=0;
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+#endif
 /* Read-only test/diagnostic snapshot, not exposed to guest code. */
 unsigned runtime_sema_waiters(uint32_t id) {
     pthread_mutex_lock(&lock);
