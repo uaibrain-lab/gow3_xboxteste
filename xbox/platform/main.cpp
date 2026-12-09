@@ -670,6 +670,7 @@ bool read_native_environment(const std::wstring& key,std::optional<std::wstring>
         return false;
     }
     std::wstring value(length,L'\0');
+    SetLastError(ERROR_SUCCESS);
     const DWORD written=GetEnvironmentVariableW(key.c_str(),value.data(),length);
     if(written>=length) return false;
     if(!written&&GetLastError()!=ERROR_SUCCESS) return false;

@@ -12,6 +12,10 @@
 #include "common/types.h"
 
 extern "C" void runtime_thread_attach_host(const char* name);
+#ifdef GOW3_UWP
+extern "C" void runtime_thread_keys_cleanup(void);
+extern "C" int runtime_thread_detach_host_current(void);
+#endif
 
 namespace Libraries::Kernel {
 class Thread {
@@ -23,7 +27,18 @@ public:
         thread = std::jthread([func = std::move(func), done = finished](std::stop_token stop) {
             runtime_thread_attach_host("spartanport:hle");
             func(stop);
-            done->store(true);
+#ifdef GOW3_UWP
+            // AvPlayer and other HLE workers can invoke native guest allocators
+            // and event callbacks. Release their guest TLS on the owning worker,
+            // after the final callback but before publishing completion.
+            runtime_thread_keys_cleanup();
+            if (!runtime_thread_detach_host_current()) {
+                std::fprintf(stderr,"HLE thread: guest TLS detach failed\n");
+                // The runtime retains the attached record. The coordinator
+                // must reject teardown/reuse instead of freeing live TLS.
+            }
+#endif
+            done->store(true,std::memory_order_release);
         });
     }
     // A thread may stop its own Thread object (AvPlayer does); it detaches instead of joining.
@@ -39,7 +54,7 @@ public:
             // Wait for its function to return, so nothing it uses is freed under it, then let go.
             std::fprintf(stderr, "HLE thread: join failed (%s); waiting for it to finish\n", error.what());
             if (thread.get_id() != std::this_thread::get_id()) {
-                for (int waited = 0; finished && !finished->load() && waited < 5000; ++waited) {
+                for (int waited = 0; finished && !finished->load(std::memory_order_acquire) && waited < 5000; ++waited) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
             }
