@@ -894,6 +894,40 @@ int runtime_memory_release_guest_windows_quiescent(void) {
     pthread_mutex_unlock(&uwp_pager_lock);
     return ok;
 }
+#ifdef GOW3_EMBEDDED_HOST
+/* Reopen only a fully released pager/guest-window subsystem. Keep the
+ * memory-table generation monotonic so surviving host TLS caches cannot
+ * mistake a previous mapping for the next session. Low-map allocations
+ * are not part of this operation and must be separately tracked/released. */
+int runtime_memory_reset_guest_windows_quiescent(void) {
+    pthread_mutex_lock(&uwp_pager_lock);
+    write_lock();
+    AcquireSRWLockExclusive(&uwp_commit_lock);
+    int ok=uwp_windows_state==UWP_WINDOWS_RELEASED &&
+           uwp_pager_closed && !uwp_swap_started &&
+           !uwp_physical && !uwp_pages && !uwp_count && !uwp_capacity &&
+           !uwp_swap_alias && !uwp_swap_section && !uwp_swap_frames &&
+           uwp_swap_file==INVALID_HANDLE_VALUE &&
+           !vmas && !vma_count && !pending_count &&
+           !hook_map && !hook_unmap && !hook_invalidate;
+    if(ok) {
+        uwp_swap_disabled=0;
+        uwp_swap_cursor=uwp_swap_view_cursor=0;
+        uwp_swap_out=uwp_swap_in=uwp_swap_disk_pages=uwp_swap_views=0;
+        uwp_swap_hash_checks=uwp_swap_hash_errors=uwp_swap_view_evictions=0;
+        uwp_faults=uwp_aliases=uwp_snapshots=uwp_moves=0;
+        allocations=maps=flexible_maps=protects=queries=0;
+        memset(uwp_swap_copy,0,sizeof(uwp_swap_copy));
+        uwp_windows_state=UWP_WINDOWS_ACTIVE;
+        __atomic_store_n(&uwp_pager_stop,0,__ATOMIC_RELEASE);
+        uwp_pager_closed=0;
+    }
+    ReleaseSRWLockExclusive(&uwp_commit_lock);
+    write_unlock();
+    pthread_mutex_unlock(&uwp_pager_lock);
+    return ok;
+}
+#endif
 #endif
 /* Writes through the backing view; 0 when part of the range has no backing. */
 int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {

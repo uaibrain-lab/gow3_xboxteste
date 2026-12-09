@@ -43,6 +43,10 @@ int runtime_memory_stop_paging(void);
  * this runtime instance. Does not release loader image or TLS. */
 int runtime_memory_clear_gpu_hooks_quiescent(void);
 int runtime_memory_release_guest_windows_quiescent(void);
+#ifdef GOW3_EMBEDDED_HOST
+/* Reset only the successfully released guest windows/pager subsystem. */
+int runtime_memory_reset_guest_windows_quiescent(void);
+#endif
 uint64_t runtime_memory_page_out(uint64_t bytes);
 int runtime_memory_selftest(void);
 #endif

@@ -18,6 +18,8 @@ bool Enabled();
 // False if any current, queued or deferred task/callback remains.
 bool IdleQuiescent();
 bool StopQuiescent();
+// Only after all producers and workers have stopped; lazy creation on next use.
+bool ResetQuiescent();
 #endif
 
 /// Starts `task` on a copy thread now (inline when the pool is disabled). Tasks run in any

@@ -356,14 +356,25 @@ private:
 };
 
 #ifdef GOW3_EMBEDDED_HOST
+// Creation is serialized; reset is only permitted after all callers
+// and workers have left. Do not destroy a static pool with live threads.
+std::mutex pool_lifecycle;
+std::unique_ptr<Pool> owned_pool;
 std::atomic<Pool*> live_pool{nullptr};
 #endif
 Pool& GetPool() {
-    static Pool pool;
 #ifdef GOW3_EMBEDDED_HOST
-    live_pool.store(&pool,std::memory_order_release);
-#endif
+    if(auto* pool=live_pool.load(std::memory_order_acquire)) return *pool;
+    std::scoped_lock lock{pool_lifecycle};
+    if(!owned_pool) {
+        owned_pool=std::make_unique<Pool>();
+        live_pool.store(owned_pool.get(),std::memory_order_release);
+    }
+    return *owned_pool;
+#else
+    static Pool pool;
     return pool;
+#endif
 }
 
 struct Batch {
@@ -384,6 +395,17 @@ bool StopQuiescent() {
     if(!batch.items.empty()) return false;
     auto* pool=live_pool.load(std::memory_order_acquire);
     return !pool || pool->StopQuiescent();
+}
+bool ResetQuiescent() {
+    if(!batch.items.empty() || in_copy_thread) return false;
+    std::scoped_lock lock{pool_lifecycle};
+    if(owned_pool && !owned_pool->StopQuiescent()) return false;
+    live_pool.store(nullptr,std::memory_order_release);
+    owned_pool.reset();
+    deferred_poster.store(nullptr,std::memory_order_release);
+    gpu_side_check.store(nullptr,std::memory_order_release);
+    yields.store(0,std::memory_order_relaxed);
+    return true; // Next session lazily creates its own configured pool.
 }
 #endif
 

@@ -360,10 +360,13 @@ static void uwp_memory_report(void) {
  * discards snapshots and swap contents; these are not persistent saves.
  * On error retain bookkeeping and refuse retry/re-entry: the host must
  * not reuse a partially dismantled runtime. */
+/* A failed partial teardown stays terminal. Only a fully successful
+ * release can be reset for the next session. */
+static enum { UWP_WINDOWS_ACTIVE, UWP_WINDOWS_RELEASING, UWP_WINDOWS_RELEASED } uwp_windows_state;
 static int uwp_release_windows(void) {
-    static int attempted;
-    if(attempted) return 0;
-    attempted=1;
+    if(uwp_windows_state==UWP_WINDOWS_RELEASED) return 1;
+    if(uwp_windows_state!=UWP_WINDOWS_ACTIVE) return 0;
+    uwp_windows_state=UWP_WINDOWS_RELEASING;
     /* Convert mapped/private replacements back into their own placeholders.
      * In particular, do not call uwp_detach: it can write swap and terminate
      * the process on failure. */
@@ -430,5 +433,6 @@ static int uwp_release_windows(void) {
     free(uwp_pages); uwp_pages=NULL;
     uwp_count=uwp_capacity=0;
     uwp_swap_frame_count=uwp_swap_disk_pages=uwp_swap_views=0;
+    uwp_windows_state=UWP_WINDOWS_RELEASED;
     return 1;
 }
