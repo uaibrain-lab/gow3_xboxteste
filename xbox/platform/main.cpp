@@ -789,6 +789,7 @@ extern "C" int runtime_rwlock_release_quiescent(void);
 extern "C" int runtime_sema_release_quiescent(void);
 extern "C" int gow3_probe_release_loader_quiescent(void);
 extern "C" int runtime_memory_release_guest_windows_quiescent(void);
+extern "C" int runtime_memory_reset_low_cursor_quiescent(void);
 namespace {
 std::mutex embedded_run_mutex;
 enum class EmbeddedRunState { Idle, Starting, Running, Returned, Failed, ReleasePending, ReleasedTerminal };
@@ -912,7 +913,9 @@ extern "C" int gow3_uwp_release_session_quiescent(unsigned* pending_stage) {
             case GOW3_RELEASE_LOADER:
                 ok=gow3_probe_release_loader_quiescent()!=0; break;
             case GOW3_RELEASE_GUEST_MEMORY:
-                ok=runtime_memory_release_guest_windows_quiescent()!=0; break;
+                ok=runtime_memory_release_guest_windows_quiescent() &&
+                   runtime_memory_reset_low_cursor_quiescent();
+                break;
             case GOW3_RELEASE_WINDOW:
                 ok=gow3_uwp_unbind_host_window_quiescent()!=0; break;
             case GOW3_RELEASE_ENVIRONMENT:

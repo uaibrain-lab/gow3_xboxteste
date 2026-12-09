@@ -83,7 +83,11 @@ static PVOID loader_veh;
 static int loader_released;
 static void remember_loader_map(void *p) {
     if (loader_map_count==sizeof(loader_maps)/sizeof(loader_maps[0])) {
+        #ifdef GOW3_EMBEDDED_HOST
+        runtime_memory_release_loader_map(p);
+        #else
         VirtualFree(p,0,MEM_RELEASE);
+        #endif
         fail("loader mapping registry exhausted");
     }
     loader_maps[loader_map_count++]=p;
@@ -1457,7 +1461,11 @@ int gow3_probe_release_loader_quiescent(void) {
     /* Free each successful reservation once. On failure retain its address
      * and remain terminal; coordinator cannot treat this as a clean stop. */
     while (loader_map_count) {
+        #ifdef GOW3_EMBEDDED_HOST
+        if (!runtime_memory_release_loader_map(loader_maps[loader_map_count-1])) return 0;
+        #else
         if (!VirtualFree(loader_maps[loader_map_count-1],0,MEM_RELEASE)) return 0;
+        #endif
         loader_maps[--loader_map_count]=NULL;
     }
     loader_released=1;

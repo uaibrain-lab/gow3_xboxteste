@@ -46,6 +46,10 @@ int runtime_memory_release_guest_windows_quiescent(void);
 #ifdef GOW3_EMBEDDED_HOST
 /* Reset only the successfully released guest windows/pager subsystem. */
 int runtime_memory_reset_guest_windows_quiescent(void);
+/* Release a loader reservation, including tracked low-address allocations. */
+int runtime_memory_release_loader_map(void *address);
+/* After loader release, while admission remains closed. */
+int runtime_memory_reset_low_cursor_quiescent(void);
 #endif
 uint64_t runtime_memory_page_out(uint64_t bytes);
 int runtime_memory_selftest(void);

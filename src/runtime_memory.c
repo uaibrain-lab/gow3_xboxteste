@@ -739,15 +739,55 @@ uintptr_t runtime_memory_resolve(const char *name) {
  * [LOW_MIN, USER_MIN): PS4 code packs pointers into 40-bit fields. */
 #define LOW_MIN UINT64_C(0x0800000000)
 static uintptr_t low_next=LOW_MIN;
+#ifdef GOW3_EMBEDDED_HOST
+/* Loader low reservations are separate from the pager's guest windows.
+ * Retain ownership until VirtualFree succeeds, including partial teardown. */
+typedef struct LowReservation {
+    void *address;
+    struct LowReservation *next;
+} LowReservation;
+static LowReservation *low_reservations;
+int runtime_memory_release_loader_map(void *address) {
+    if (!address) return 0;
+    write_lock();
+    LowReservation **at=&low_reservations;
+    while (*at && (*at)->address!=address) at=&(*at)->next;
+    int ok=VirtualFree(address,0,MEM_RELEASE)!=0;
+    if (ok && *at) {
+        LowReservation *r=*at;
+        *at=r->next;
+        free(r);
+    }
+    write_unlock();
+    return ok;
+}
+int runtime_memory_reset_low_cursor_quiescent(void) {
+    write_lock();
+    int ok=runtime_guest_stop_requested() && !low_reservations;
+    if (ok) low_next=LOW_MIN;
+    write_unlock();
+    return ok;
+}
+#endif
 void *runtime_low_map(size_t size, int prot) {
+    if (!size || size>USER_MIN-LOW_MIN || size>SIZE_MAX-(PAGE-1)) return NULL;
     size=align_up(size,PAGE);
     write_lock();
 #ifdef _WIN32
+#ifdef GOW3_EMBEDDED_HOST
+    LowReservation *record=malloc(sizeof(*record));
+    if (!record) { write_unlock(); return NULL; }
+#endif
     void *p=NULL;
     while (!p && low_next+size<=USER_MIN) {
         p=VirtualAlloc((void *)low_next,size,MEM_RESERVE|MEM_COMMIT,win_prot(prot));
         low_next+=size+UINT64_C(65536); /* unmapped gap catches overruns; allocation granularity */
     }
+#ifdef GOW3_EMBEDDED_HOST
+    if (p) {
+        record->address=p; record->next=low_reservations; low_reservations=record;
+    } else free(record);
+#endif
     write_unlock();
     return p;
 #else
