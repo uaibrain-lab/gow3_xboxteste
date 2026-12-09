@@ -1,6 +1,17 @@
 /* Narrow, explicit PS4 libc contracts. No automatic success stubs. */
 #define _CRT_RAND_S
 #include "runtime.h"
+#ifdef GOW3_EMBEDDED_HOST
+static int guest_stop_requested;
+int runtime_guest_stop_requested(void) {
+    return __atomic_load_n(&guest_stop_requested,__ATOMIC_ACQUIRE);
+}
+int runtime_request_guest_stop(void) {
+    __atomic_store_n(&guest_stop_requested,1,__ATOMIC_RELEASE);
+    runtime_thread_close_guest_admission();
+    return runtime_sema_request_stop();
+}
+#endif
 #include "gpu/spartanportgpu.h"
 #include <stdio.h>
 #include <stdlib.h>

@@ -62,6 +62,11 @@ typedef struct {
     size_t pending_creates, native_exited, native_not_exited, unknown_native_exit, host_records, host_attached;
 } RuntimeThreadDrainStatus;
 void runtime_thread_close_guest_admission(void);
+#ifdef GOW3_EMBEDDED_HOST
+/* Cooperative stop, not thread termination. Cleanup/unlock remain legal. */
+int runtime_request_guest_stop(void);
+int runtime_guest_stop_requested(void);
+#endif
 void runtime_thread_drain_status(RuntimeThreadDrainStatus *out);
 /* Terminal operation on tracking handles, not a full session reset. */
 int runtime_thread_release_exit_tracking(void);

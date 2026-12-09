@@ -20,6 +20,24 @@ typedef struct {
 } GuestMutex;
 _Static_assert(offsetof(GuestMutex,libc_flags)==0x20,"Guest libc mutex flags offset");
 static size_t created, locks, unlocks;
+
+#ifdef GOW3_EMBEDDED_HOST
+/* Bounded native waits preserve pthread ownership and original absolute
+ * deadlines. Cancellation returns through the normal guest API, not longjmp. */
+static int stop_slice(struct timespec *slice,const struct timespec *end) {
+    if(runtime_guest_stop_requested()) return ECANCELED;
+    if(clock_gettime(CLOCK_REALTIME,slice)) return EINVAL;
+    slice->tv_nsec+=20000000;
+    if(slice->tv_nsec>=1000000000) { ++slice->tv_sec; slice->tv_nsec-=1000000000; }
+    if(end && (end->tv_sec<slice->tv_sec ||
+        (end->tv_sec==slice->tv_sec && end->tv_nsec<=slice->tv_nsec))) {
+        *slice=*end;
+        return 0;
+    }
+    return 1;
+}
+#endif
+
 static int32_t orbis_error(int e) {
     if (!e) return 0;
     unsigned code;
@@ -30,6 +48,9 @@ static int32_t orbis_error(int e) {
     case EINVAL: code=22; break;
     case EAGAIN: code=35; break;
     case EDEADLK: code=11; break;
+#ifdef GOW3_EMBEDDED_HOST
+    case ECANCELED: code=85; break;
+#endif
     default: fprintf(stderr, "STOP: unmapped host pthread error %d\n", e); exit(21);
     }
     return (int32_t)(UINT32_C(0x80020000) | code);
@@ -72,10 +93,23 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
 }
 /* Waits that block are noted for the thread report; the owner is the thread that got the lock last. */
 static int lock_noting(GuestMutex *m, const struct timespec *end, uintptr_t caller) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_guest_stop_requested()) return ECANCELED;
+#endif
     int e = pthread_mutex_trylock(&m->native);
     if (e == EBUSY) {
         runtime_wait_begin("mutex", m->name, m, m->owner, caller);
+#ifdef GOW3_EMBEDDED_HOST
+        for (;;) {
+            struct timespec slice;
+            int more=stop_slice(&slice,end);
+            if(more!=0 && more!=1) { e=more; break; }
+            e=pthread_mutex_timedlock(&m->native,&slice);
+            if(e!=ETIMEDOUT || !more) break;
+        }
+#else
         e = end ? pthread_mutex_timedlock(&m->native, end) : pthread_mutex_lock(&m->native);
+#endif
         runtime_wait_end();
     }
     if (!e) m->owner = runtime_thread_self();
@@ -106,6 +140,9 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_guest_stop_requested()) return orbis_error(ECANCELED);
+#endif
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
@@ -166,7 +203,18 @@ static int cond_wait_noting(GuestCond *c, GuestMutex *m, const struct timespec *
     snprintf(object, sizeof(object), "%s%s%s", c->name, m->name[0] ? " with mutex " : "", m->name);
     runtime_wait_begin(end ? "condition (timed)" : "condition", object, c, NULL, caller);
     m->owner = NULL;
+#ifdef GOW3_EMBEDDED_HOST
+    int e;
+    for (;;) {
+        struct timespec slice;
+        int more=stop_slice(&slice,end);
+        if(more!=0 && more!=1) { e=more; break; }
+        e=pthread_cond_timedwait(&c->native,&m->native,&slice);
+        if(e!=ETIMEDOUT || !more) break;
+    }
+#else
     const int e = end ? pthread_cond_timedwait(&c->native, &m->native, end) : pthread_cond_wait(&c->native, &m->native);
+#endif
     m->owner = runtime_thread_self();
     runtime_wait_end();
     return e;

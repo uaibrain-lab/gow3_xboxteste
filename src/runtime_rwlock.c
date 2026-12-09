@@ -8,6 +8,25 @@
 #include <pthread.h>
 #include <errno.h>
 #include <limits.h>
+#include <time.h>
+
+#ifdef GOW3_EMBEDDED_HOST
+/* Bounded native waits preserve pthread ownership and original absolute
+ * deadlines. Cancellation returns through the normal guest API, not longjmp. */
+static int stop_slice(struct timespec *slice,const struct timespec *end) {
+    if(runtime_guest_stop_requested()) return ECANCELED;
+    if(clock_gettime(CLOCK_REALTIME,slice)) return EINVAL;
+    slice->tv_nsec+=20000000;
+    if(slice->tv_nsec>=1000000000) { ++slice->tv_sec; slice->tv_nsec-=1000000000; }
+    if(end && (end->tv_sec<slice->tv_sec ||
+        (end->tv_sec==slice->tv_sec && end->tv_nsec<=slice->tv_nsec))) {
+        *slice=*end;
+        return 0;
+    }
+    return 1;
+}
+#endif
+
 typedef struct Holder {
     pthread_t thread;
     unsigned readers, writer, pending;
@@ -35,6 +54,9 @@ static int32_t error(int e) {
     case EINVAL: code=22; break;
     case EAGAIN: code=35; break;
     case ETIMEDOUT: code=60; break;
+#ifdef GOW3_EMBEDDED_HOST
+    case ECANCELED: code=85; break;
+#endif
     default: fprintf(stderr,"STOP: unmapped rwlock error %d\n",e); exit(21);
     }
     return (int32_t)(UINT32_C(0x80020000)|code);
@@ -69,6 +91,9 @@ static void prune_locked(Rwlock *r, Holder *h) {
 enum Operation { READ, WRITE, TRY_READ, TRY_WRITE, TIMED_READ, TIMED_WRITE };
 static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time, uintptr_t caller) {
     if (!handle) return error(EINVAL);
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_guest_stop_requested()) return error(ECANCELED);
+#endif
     int writer=op==WRITE || op==TRY_WRITE || op==TIMED_WRITE;
     int attempt=op==TRY_READ || op==TRY_WRITE;
     int timed=op==TIMED_READ || op==TIMED_WRITE;
@@ -95,7 +120,16 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
     e=writer ? pthread_rwlock_trywrlock(&r->native) : pthread_rwlock_tryrdlock(&r->native);
     if (!attempt && !timed && e==EBUSY) {
         runtime_wait_begin(writer ? "rwlock (write)" : "rwlock (read)",r->name,r,NULL,caller);
+#ifdef GOW3_EMBEDDED_HOST
+        do {
+            struct timespec slice;
+            int more=stop_slice(&slice,NULL);
+            if(more!=1) { e=more; break; }
+            e=writer ? pthread_rwlock_timedwrlock(&r->native,&slice) : pthread_rwlock_timedrdlock(&r->native,&slice);
+        } while(e==ETIMEDOUT);
+#else
         e=writer ? pthread_rwlock_wrlock(&r->native) : pthread_rwlock_rdlock(&r->native);
+#endif
         runtime_wait_end();
     }
     if (timed && e==EBUSY) {
@@ -103,7 +137,17 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
         else {
             struct timespec deadline={.tv_sec=(time_t)time->seconds,.tv_nsec=(long)time->nanoseconds};
             runtime_wait_begin(writer ? "rwlock (timed write)" : "rwlock (timed read)",r->name,r,NULL,caller);
+#ifdef GOW3_EMBEDDED_HOST
+            for (;;) {
+                struct timespec slice;
+                int more=stop_slice(&slice,&deadline);
+                if(more!=0 && more!=1) { e=more; break; }
+                e=writer ? pthread_rwlock_timedwrlock(&r->native,&slice) : pthread_rwlock_timedrdlock(&r->native,&slice);
+                if(e!=ETIMEDOUT || !more) break;
+            }
+#else
             e=writer ? pthread_rwlock_timedwrlock(&r->native,&deadline) : pthread_rwlock_timedrdlock(&r->native,&deadline);
+#endif
             runtime_wait_end();
         }
     }
