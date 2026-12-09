@@ -233,6 +233,14 @@ std::optional<bool> AvPlayerSource::HasFrames(u32 num_frames) {
 
 bool AvPlayerSource::Start() {
     std::unique_lock lock(m_state_mutex);
+#ifdef GOW3_EMBEDDED_HOST
+    // Natural EOF leaves joinable native handles for this owner to reap.
+    if(m_demuxer_thread.Running() || m_video_decoder_thread.Running() ||
+       m_audio_decoder_thread.Running()) return false;
+    m_demuxer_thread.Join();
+    m_video_decoder_thread.Join();
+    m_audio_decoder_thread.Join();
+#endif
 
     if (!m_video_stream_index && !m_audio_stream_index) {
         LOG_ERROR(Lib_AvPlayer, "Could not start playback. No streams.");
@@ -294,9 +302,16 @@ bool AvPlayerSource::Start() {
             m_audio_buffers.Push(GuestBuffer(m_memory_replacement, 0x10, size, false));
         }
     }
+#ifdef GOW3_EMBEDDED_HOST
+    // Publish both decoder completions before demux can reach EOF.
+    m_video_decoder_thread.Run([this](std::stop_token stop) { this->VideoDecoderThread(stop); });
+    m_audio_decoder_thread.Run([this](std::stop_token stop) { this->AudioDecoderThread(stop); });
+    m_demuxer_thread.Run([this](std::stop_token stop) { this->DemuxerThread(stop); });
+#else
     m_demuxer_thread.Run([this](std::stop_token stop) { this->DemuxerThread(stop); });
     m_video_decoder_thread.Run([this](std::stop_token stop) { this->VideoDecoderThread(stop); });
     m_audio_decoder_thread.Run([this](std::stop_token stop) { this->AudioDecoderThread(stop); });
+#endif
     m_start_time = std::chrono::high_resolution_clock::now();
     return true;
 }
@@ -313,9 +328,20 @@ bool AvPlayerSource::Stop() {
         m_up_data_streamer->Reset();
     }
 
+#ifdef GOW3_EMBEDDED_HOST
+    // Stop all producers before joining any. The demux worker no longer
+    // competes with this owner for the decoders' std::jthread objects.
+    m_demuxer_thread.RequestStop();
+    m_video_decoder_thread.RequestStop();
+    m_audio_decoder_thread.RequestStop();
+    m_demuxer_thread.Join();
+    m_video_decoder_thread.Join();
+    m_audio_decoder_thread.Join();
+#else
     m_video_decoder_thread.Stop();
     m_audio_decoder_thread.Stop();
     m_demuxer_thread.Stop();
+#endif
 
     m_current_audio_frame.reset();
     m_current_video_frame.reset();
@@ -599,12 +625,22 @@ void AvPlayerSource::DemuxerThread(std::stop_token stop) {
     m_video_buffers_cv.Notify();
     m_audio_buffers_cv.Notify();
 
+#ifdef GOW3_EMBEDDED_HOST
+    // Await decoder completion without touching their native join handles.
+    while(!stop.stop_requested() &&
+          (m_video_decoder_thread.Running() || m_audio_decoder_thread.Running()))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if(!stop.stop_requested()) m_state.OnEOF();
+#else
     m_video_decoder_thread.Join();
     m_audio_decoder_thread.Join();
     m_state.OnEOF();
+#endif
 
     LOG_INFO(Lib_AvPlayer, "Demuxer Thread exited normally");
+#ifndef GOW3_EMBEDDED_HOST
     m_demuxer_thread.Join();
+#endif
 }
 
 AvPlayerSource::AVFramePtr AvPlayerSource::ConvertVideoFrame(const AVFrame& frame) {
@@ -760,7 +796,9 @@ void AvPlayerSource::VideoDecoderThread(std::stop_token stop) {
     }
 
     LOG_INFO(Lib_AvPlayer, "Video Decoder Thread exited normally");
+#ifndef GOW3_EMBEDDED_HOST
     m_video_decoder_thread.Join();
+#endif
 }
 
 AvPlayerSource::AVFramePtr AvPlayerSource::ConvertAudioFrame(const AVFrame& frame) {
@@ -879,7 +917,9 @@ void AvPlayerSource::AudioDecoderThread(std::stop_token stop) {
     }
 
     LOG_INFO(Lib_AvPlayer, "Audio Decoder Thread exited normally");
+#ifndef GOW3_EMBEDDED_HOST
     m_audio_decoder_thread.Join();
+#endif
 }
 
 bool AvPlayerSource::HasRunningThreads() const {

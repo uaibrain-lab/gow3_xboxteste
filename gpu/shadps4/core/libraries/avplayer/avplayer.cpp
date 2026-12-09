@@ -39,6 +39,11 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    // A guest callback cannot synchronously destroy the worker that is
+    // invoking it. Return a real error; the external game owner may retry.
+    if(Kernel::Thread::InWorker()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     delete handle;
     return ORBIS_OK;
 }

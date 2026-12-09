@@ -114,11 +114,18 @@ AvPlayerState::AvPlayerState(const AvPlayerInitData& init_data)
 }
 
 AvPlayerState::~AvPlayerState() {
+#ifdef GOW3_EMBEDDED_HOST
+    // Controller callbacks can still access the source. Join the controller
+    // before acquiring its source lock and destroying the decoders.
+    m_controller_thread.Stop();
+#endif
     {
         std::unique_lock lock(m_source_mutex);
         m_up_source.reset();
     }
+#ifndef GOW3_EMBEDDED_HOST
     m_controller_thread.Stop();
+#endif
     m_event_queue.Clear();
 }
 

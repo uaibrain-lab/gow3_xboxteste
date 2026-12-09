@@ -10,6 +10,9 @@
 #include <system_error>
 #include <thread>
 #include "common/types.h"
+#ifdef GOW3_EMBEDDED_HOST
+#include <windows.h>
+#endif
 
 extern "C" void runtime_thread_attach_host(const char* name);
 #ifdef GOW3_UWP
@@ -22,9 +25,27 @@ class Thread {
 public:
     Thread() = default;
     ~Thread() { Stop(); }
+#ifdef GOW3_EMBEDDED_HOST
+    // Guest callbacks on these workers must not delete their own owner.
+    static bool InWorker() { return in_worker; }
+    bool Running() const {
+        return completion && !completion->finished.load(std::memory_order_acquire);
+    }
+    void RequestStop() { if(thread.joinable()) thread.request_stop(); }
+#endif
     void Run(std::function<void(std::stop_token)>&& func) {
+#ifdef GOW3_EMBEDDED_HOST
+        completion=std::make_shared<Completion>();
+        thread=std::jthread([func=std::move(func),done=completion](std::stop_token stop) {
+            in_worker=true;
+            HANDLE native=nullptr;
+            if(!DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),
+                                &native,SYNCHRONIZE,FALSE,0)) native=nullptr;
+            done->native.store(native,std::memory_order_release);
+#else
         finished = std::make_shared<std::atomic<bool>>(false);
         thread = std::jthread([func = std::move(func), done = finished](std::stop_token stop) {
+#endif
             runtime_thread_attach_host("spartanport:hle");
             func(stop);
 #ifdef GOW3_UWP
@@ -38,7 +59,12 @@ public:
                 // must reject teardown/reuse instead of freeing live TLS.
             }
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+            in_worker=false;
+            done->finished.store(true,std::memory_order_release);
+#else
             done->store(true,std::memory_order_release);
+#endif
         });
     }
     // A thread may stop its own Thread object (AvPlayer does); it detaches instead of joining.
@@ -46,6 +72,25 @@ public:
     // join is logged and the thread detached instead.
     void Join() {
         if (!thread.joinable()) return;
+#ifdef GOW3_EMBEDDED_HOST
+        // Never detach a running worker. All AvPlayer worker-side self joins
+        // are removed; the external owner is responsible for reaping.
+        if(thread.get_id()==std::this_thread::get_id()) return;
+        for (;;) {
+            try { thread.join(); return; }
+            catch (const std::system_error& error) {
+                std::fprintf(stderr,"HLE thread: join failed (%s); retaining ownership\n",error.what());
+                // A published completion flag alone is not native thread exit.
+                // Fall back only after the duplicated OS thread handle signals.
+                HANDLE native=completion ? completion->native.load(std::memory_order_acquire) : nullptr;
+                if(native && WaitForSingleObject(native,20)==WAIT_OBJECT_0) {
+                    try { thread.detach(); return; }
+                    catch(const std::system_error&) {}
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+#else
         try {
             if (thread.get_id() == std::this_thread::get_id()) thread.detach();
             else thread.join();
@@ -60,6 +105,7 @@ public:
             }
             if (thread.joinable()) thread.detach();
         }
+#endif
     }
     bool Joinable() const { return thread.joinable(); }
     void Stop() {
@@ -71,6 +117,18 @@ public:
 
 private:
     std::jthread thread;
+#ifdef GOW3_EMBEDDED_HOST
+    struct Completion {
+        std::atomic<bool> finished{false};
+        std::atomic<HANDLE> native{nullptr};
+        ~Completion() {
+            if(HANDLE h=native.load(std::memory_order_acquire)) CloseHandle(h);
+        }
+    };
+    inline static thread_local bool in_worker=false;
+    std::shared_ptr<Completion> completion;
+#else
     std::shared_ptr<std::atomic<bool>> finished;
+#endif
 };
 } // namespace Libraries::Kernel
