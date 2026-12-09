@@ -23,6 +23,8 @@
 #include <SDL3/SDL.h>
 #include "../spartanportgpu.h"
 #include "common/elf_info.h"
+#include "common/path_util.h"
+#include "core/emulator_settings.h"
 #include "common/logging/log.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libs.h"
@@ -263,6 +265,10 @@ extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
     if (config->user_dir && !std::getenv("SPARTAN_GPU_USER_DIR")) _putenv_s("SPARTAN_GPU_USER_DIR", config->user_dir);
 #else
     if (config->user_dir) setenv("SPARTAN_GPU_USER_DIR", config->user_dir, 0);
+#endif
+#ifdef GOW3_EMBEDDED_HOST
+    Common::FS::RefreshUserPathsQuiescent();
+    EmulatorSettings.ReloadSession();
 #endif
     Core::Emulator::FillElfInfo(*config);
     // The window carries the project name; the dump's own title stays in ElfInfo (above).

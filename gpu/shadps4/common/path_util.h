@@ -104,6 +104,10 @@ constexpr auto LOG_FILE = "shad_log.txt";
  * @param new_path New filesystem path
  */
 void SetUserPath(PathType user_path, const std::filesystem::path& new_path);
+#ifdef GOW3_EMBEDDED_HOST
+// Re-read SPARTAN_GPU_USER_DIR on the exclusive boot worker before cache users start.
+void RefreshUserPathsQuiescent();
+#endif
 
 /**
  * Recursively searches for an installed game by its ID.

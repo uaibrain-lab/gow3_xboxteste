@@ -717,7 +717,7 @@ bool apply_environment_locked(const std::map<std::string,std::string>& values) {
 
 std::map<std::string,std::string> embedded_environment(const Gow3BootPlan& plan) {
     std::map<std::string,std::string> values={
-        {"SPARTAN_UWP_LAUNCHER","1"},
+        {"SPARTAN_UWP_LAUNCHER","0"},
         {"SPARTAN_PRECOMPILE_DUMP",plan.dump},
         {"SPARTAN_GPU_USER_DIR",plan.user},
         {"SPARTAN_UWP_SWAP_FILE",plan.engine_root+"\\gow3-swap.bin"},

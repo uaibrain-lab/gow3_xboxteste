@@ -84,8 +84,7 @@ static std::optional<std::filesystem::path> GetBundleParentDirectory() {
 }
 #endif
 
-static auto& UserPaths() {
-    static auto paths = [] {
+static auto BuildUserPaths() {
     // spartanport: the port keeps GPU caches where SPARTAN_GPU_USER_DIR points.
     const char* port_dir = std::getenv("SPARTAN_GPU_USER_DIR");
     auto user_dir = port_dir ? std::filesystem::path(port_dir) : std::filesystem::current_path() / PORTABLE_DIR;
@@ -152,9 +151,20 @@ static auto& UserPaths() {
     }
 
     return paths;
-    }();
+}
+
+static auto& UserPaths() {
+    static auto paths=BuildUserPaths();
     return paths;
 }
+#ifdef GOW3_EMBEDDED_HOST
+// No renderer/cache users from the previous session may remain. Build the
+// replacement first, so a filesystem failure does not publish a partial map.
+void RefreshUserPathsQuiescent() {
+    auto replacement=BuildUserPaths();
+    UserPaths().swap(replacement);
+}
+#endif
 
 bool ValidatePath(const fs::path& path) {
     if (path.empty()) {

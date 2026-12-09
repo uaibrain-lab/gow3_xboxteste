@@ -344,7 +344,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     // spartanport: the launcher's "Start game without loading shaders" (StartOnDemand below).
     [[maybe_unused]] bool on_demand = false;
-#ifdef GOW3_UWP
+#if defined(GOW3_UWP) && !defined(GOW3_EMBEDDED_HOST)
     if (const char* launcher=std::getenv("SPARTAN_UWP_LAUNCHER"); launcher && *launcher=='1') {
         std::string title="God of War III Remastered";
         char folder_line[600]{};
