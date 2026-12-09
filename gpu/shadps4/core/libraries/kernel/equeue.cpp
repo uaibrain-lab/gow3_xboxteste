@@ -20,6 +20,9 @@
 extern "C" void runtime_wait_begin(const char* kind, const char* object, const void* address,
                                    const void* holder, uintptr_t caller);
 extern "C" void runtime_wait_end(void);
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_guest_stop_requested(void);
+#endif
 #endif
 
 namespace Libraries::Kernel {
@@ -38,12 +41,18 @@ EqueueInternal* GetEqueue(OrbisKernelEqueue eq) {
 }
 
 static void HrTimerCallback(OrbisKernelEqueue eq, const OrbisKernelEvent& kevent) {
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return;
+#endif
     if (kqueues.contains(eq)) {
         kqueues[eq]->TriggerEvent(kevent.ident, OrbisKernelEvent::Filter::HrTimer, kevent.udata);
     }
 }
 
 static void TimerCallback(OrbisKernelEqueue eq, const OrbisKernelEvent& kevent) {
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return;
+#endif
     if (kqueues.contains(eq) && kqueues[eq]->EventExists(kevent.ident, kevent.filter)) {
         kqueues[eq]->TriggerEvent(kevent.ident, OrbisKernelEvent::Filter::Timer, kevent.udata);
         if (!(kevent.flags & OrbisKernelEvent::Flags::OneShot)) {
@@ -179,9 +188,16 @@ bool EqueueInternal::RemoveEvent(u64 id, s16 filter) {
 }
 
 int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKernelUseconds* timo) {
+#ifdef GOW3_EMBEDDED_HOST
+    // A negative result denotes cancellation, never a synthetic event.
+    if (runtime_guest_stop_requested()) return -1;
+#endif
     if (timo != nullptr && *timo == 0) {
         // Effectively acts as a poll; only events that have already
         // arrived at the time of this function call can be received
+#ifdef GOW3_EMBEDDED_HOST
+        std::scoped_lock lock{m_mutex};
+#endif
         return GetTriggeredEvents(ev, num);
     }
     const auto micros = timo ? *timo : 0u;
@@ -198,6 +214,21 @@ int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKern
         return count > 0;
     };
 
+#ifdef GOW3_EMBEDDED_HOST
+    // Check the shared stop flag without holding a registry lock across a
+    // wait. Preserve one absolute timeout rather than restarting it per slice.
+    std::unique_lock lock{m_mutex};
+    using Clock=std::chrono::steady_clock;
+    const auto deadline=micros ? Clock::now()+std::chrono::microseconds(micros) : Clock::time_point::max();
+    for (;;) {
+        if (runtime_guest_stop_requested()) return -1;
+        if (predicate()) return count;
+        const auto now=Clock::now();
+        if (now>=deadline) return 0;
+        const auto slice=now+std::chrono::milliseconds(20);
+        m_cond.wait_until(lock, slice<deadline ? slice : deadline);
+    }
+#else
     if (micros == 0) {
         // Wait indefinitely for events
         std::unique_lock lock{m_mutex};
@@ -209,6 +240,7 @@ int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKern
     }
 
     return count;
+#endif
 }
 
 bool EqueueInternal::TriggerEvent(u64 ident, s16 filter, void* trigger_data) {
@@ -287,6 +319,9 @@ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros)
                                            : curr_clock + std::chrono::microseconds{micros};
     int count = 0;
     do {
+#ifdef GOW3_EMBEDDED_HOST
+        if (runtime_guest_stop_requested()) return -1;
+#endif
         curr_clock = std::chrono::steady_clock::now();
         {
             std::scoped_lock lock{m_mutex};
@@ -420,6 +455,12 @@ s32 PS4_SYSV_ABI posix_kevent(s32 handle, OrbisKernelEvent* changelist, u64 ncha
             count = equeue->WaitForEvents(eventlist, nevents, nullptr);
         }
     }
+#ifdef GOW3_EMBEDDED_HOST
+    if (count<0) {
+        *__Error()=POSIX_ECANCELED;
+        return ORBIS_FAIL;
+    }
+#endif
     return count;
 }
 
@@ -496,6 +537,12 @@ int PS4_SYSV_ABI sceKernelWaitEqueue(OrbisKernelEqueue eq, OrbisKernelEvent* ev,
     runtime_wait_end();
 #endif
 
+#ifdef GOW3_EMBEDDED_HOST
+    if (*out<0) {
+        *out=0;
+        return ORBIS_KERNEL_ERROR_ECANCELED;
+    }
+#endif
     if (*out == 0) {
         return ORBIS_KERNEL_ERROR_ETIMEDOUT;
     }
