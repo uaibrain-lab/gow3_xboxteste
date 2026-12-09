@@ -30,6 +30,12 @@ int spartanportgpu_stop_graphics_workers(void);
  * have stopped: retire queue work and release the native swapchain.
  * Does not release the renderer itself or grant permission to resume UI. */
 int spartanportgpu_release_host_surface(void);
+#ifdef GOW3_EMBEDDED_HOST
+/* Final renderer destruction. Requires all external callers and pager
+ * quiescent, graphics/window workers joined, guest memory still mapped. */
+int spartanportgpu_release_renderer_quiescent(void);
+int spartanportgpu_release_kernel_queues_quiescent(void);
+#endif
 int spartanportgpu_release_window_wrapper(void);
 /* Timer producers must be quiescent; does not clear pending handlers. */
 int spartanportgpu_stop_kernel_service(void);

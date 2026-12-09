@@ -11,6 +11,10 @@ namespace Core {
 class MemoryManager {
 public:
     void SetRasterizer(Vulkan::Rasterizer* rasterizer_);
+#ifdef GOW3_EMBEDDED_HOST
+    // Only after runtime_memory_clear_gpu_hooks_quiescent succeeds.
+    void ClearRasterizerQuiescent() { rasterizer=nullptr; }
+#endif
     AddressSpace& GetAddressSpace() { return impl; }
     bool IsValidGpuMapping(VAddr virtual_addr, u64 size) {
         // The PS4's GPU can only handle 40 bit addresses.

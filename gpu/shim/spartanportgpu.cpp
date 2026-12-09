@@ -28,6 +28,9 @@
 #include "core/libraries/libs.h"
 #include "core/memory.h"
 #include "core/signals.h"
+#ifdef GOW3_EMBEDDED_HOST
+#include "core/platform.h"
+#endif
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/movie_bars.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -55,6 +58,9 @@ int32_t* runtime_errno(void);
 void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
 // runtime.c: exit counters (and the ISA site report), as on the guest's own exit
 void runtime_report(void);
+#ifdef GOW3_EMBEDDED_HOST
+int runtime_memory_clear_gpu_hooks_quiescent(void);
+#endif
 }
 
 Frontend::WindowSDL* g_window = nullptr;
@@ -202,6 +208,9 @@ bool g_window_ready;
 #ifdef GOW3_UWP
 bool g_embedded_window;
 bool g_graphics_workers_stopped;
+#ifdef GOW3_EMBEDDED_HOST
+bool g_renderer_released=false;
+#endif
 std::atomic<bool> g_window_stop{false};
 #endif
 } // namespace
@@ -309,6 +318,9 @@ extern "C" int spartanportgpu_enable_embedded_window(void) {
     if (!SpartanOverlay::UseHostMenu()) return 0;
     g_embedded_window=true;
     g_graphics_workers_stopped=false;
+#ifdef GOW3_EMBEDDED_HOST
+    g_renderer_released=false;
+#endif
     return 1;
 }
 extern "C" int spartanportgpu_stop_window_pump(void) {
@@ -336,6 +348,7 @@ extern "C" int spartanportgpu_stop_graphics_workers(void) {
 #endif
     if (liverpool) liverpool->StopCommandProcessor();
 #ifdef GOW3_EMBEDDED_HOST
+    if(presenter && !presenter->GetRasterizer().StopAuxiliaryWorkersForHost()) return 0;
     if(!SpartanCopy::StopQuiescent()) return 0;
 #endif
     g_graphics_workers_stopped=true;
@@ -347,6 +360,29 @@ extern "C" int spartanportgpu_release_host_surface(void) {
     if (!g_embedded_window || !g_graphics_workers_stopped || g_window_thread.joinable()) return 0;
     return !presenter || presenter->ReleaseHostSurface();
 }
+#ifdef GOW3_EMBEDDED_HOST
+// Coordinator only after every external producer (including pager, HLE,
+// diagnostic and native fault dispatch users) has stopped. Keep guest
+// backing and the window alive until Vulkan objects have been destroyed.
+extern "C" int spartanportgpu_release_renderer_quiescent(void) {
+    if(g_renderer_released) return 1;
+    if(!g_embedded_window || !g_graphics_workers_stopped || g_window_thread.joinable()) return 0;
+    if(!spartanportgpu_release_host_surface()) return 0;
+    if(!runtime_memory_clear_gpu_hooks_quiescent()) return 0;
+    try {
+        Platform::IrqC::Instance()->ReleaseQuiescent();
+        Libraries::VideoOut::ReleaseVideoOutForHost();
+        if(liverpool) liverpool->BindRasterizer(nullptr);
+        // Keep Liverpool alive while the presenter's cache objects are
+        // destroyed. Detach the runtime pointer without reinstalling hooks.
+        Core::Memory::Instance()->ClearRasterizerQuiescent();
+        presenter.reset();
+        liverpool.reset();
+        g_renderer_released=true;
+        return 1;
+    } catch(...) { return 0; }
+}
+#endif
 extern "C" int spartanportgpu_release_window_wrapper(void) {
     if (!g_embedded_window || g_window_thread.joinable() || presenter || liverpool) return 0;
     std::scoped_lock lock{g_window_mutex};
@@ -440,6 +476,25 @@ int* PS4_SYSV_ABI __Error() {
 } // namespace Libraries::Kernel
 #ifdef GOW3_UWP
 extern "C" int spartanportgpu_stop_kernel_service(void) { return Libraries::Kernel::StopKernelService(); }
+#ifdef GOW3_EMBEDDED_HOST
+namespace Libraries::Kernel { void ReleaseEqueuesQuiescent(); }
+extern "C" int spartanportgpu_release_kernel_queues_quiescent(void) {
+    if(!g_renderer_released) return 0;
+    // Stop joins the only executor. Queue destruction cancels timers.
+    if(!Libraries::Kernel::StopKernelService()) return 0;
+    try {
+        Libraries::Kernel::ReleaseEqueuesQuiescent();
+        auto& context=Libraries::Kernel::io_context;
+        context.restart();
+        // Stop flag prevents all cancelled or already-ready timers from
+        // dispatching a guest event or rearming themselves.
+        context.poll();
+        context.stop();
+        g_symbols.clear();
+        return 1;
+    } catch(...) { return 0; }
+}
+#endif
 #endif
 
 // RenderDoc capture hooks: not used by the port. Screenshots (F12) are taken by the presenter:

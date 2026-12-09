@@ -84,6 +84,21 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     g_report_rasterizer.store(this, std::memory_order_release);
 }
 
+#ifdef GOW3_EMBEDDED_HOST
+bool Rasterizer::StopAuxiliaryWorkersForHost() {
+    // This is after the GPU command producer has joined, not a substitute
+    // for draining its packets. Do not destroy a live draw packet.
+    if(draw_pipe && !draw_pipe->Idle()) return false;
+    try {
+        draw_pipe.reset();
+        bind_helper.StopQuiescent();
+        draw_prep.reset();
+        pipeline_cache.StopWorkersForHost();
+        return true;
+    } catch(...) { return false; }
+}
+#endif
+
 Rasterizer::~Rasterizer() {
     g_report_rasterizer.store(nullptr, std::memory_order_release);
 }

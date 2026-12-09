@@ -441,9 +441,21 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 }
 
 PipelineCache::~PipelineCache() {
+#ifdef GOW3_EMBEDDED_HOST
+    StopWorkersForHost();
+#else
     StopWarmUp();
     FinishCompilations();
+#endif
 }
+#ifdef GOW3_EMBEDDED_HOST
+void PipelineCache::StopWorkersForHost() {
+    if(host_workers_stopped) return;
+    StopWarmUp();
+    FinishCompilations();
+    host_workers_stopped=true;
+}
+#endif
 
 // spartanport: shader/pipeline compile time on the GPU thread, reported by SPARTAN_FRAME_STATS.
 std::atomic<u64> g_spartanport_compile_ns;

@@ -82,6 +82,11 @@ struct IrqController {
         }
     }
 
+#ifdef GOW3_EMBEDDED_HOST
+    // No registering/signaling threads may remain. Callbacks may retain
+    // addresses of video ports, GPU processors and event queues.
+    void ReleaseQuiescent() { irq_contexts.clear(); }
+#endif
 private:
     struct IrqContext {
         std::unordered_map<void*, IrqHandler> persistent_handlers{};

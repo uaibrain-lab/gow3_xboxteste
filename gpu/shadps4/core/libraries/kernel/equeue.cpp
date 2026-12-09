@@ -32,6 +32,15 @@ extern void KernelSignalRequest();
 
 static std::unordered_map<s32, EqueueInternal*> kqueues;
 static constexpr auto HrTimerSpinlockThresholdNs = 1200000u;
+#ifdef GOW3_EMBEDDED_HOST
+// Caller has joined the kernel service and all queue users, including
+// videoout, GPU interrupts and guest waiters. Timer destructors cancel
+// their operations; handlers capture the numeric handle, not the object.
+void ReleaseEqueuesQuiescent() {
+    for(auto& [id,queue]:kqueues) delete queue;
+    kqueues.clear();
+}
+#endif
 
 EqueueInternal* GetEqueue(OrbisKernelEqueue eq) {
     if (!kqueues.contains(eq)) {
@@ -156,7 +165,7 @@ bool EqueueInternal::ScheduleEvent(u64 id, s16 filter,
     }
 
     it->timer->async_wait(
-        [this, event_data = event.event, callback](const boost::system::error_code& ec) {
+        [handle = m_handle, event_data = event.event, callback](const boost::system::error_code& ec) {
             if (ec) {
                 if (ec != boost::system::errc::operation_canceled) {
                     LOG_ERROR(Kernel_Event, "Timer callback error: {}", ec.message());
@@ -166,7 +175,10 @@ bool EqueueInternal::ScheduleEvent(u64 id, s16 filter,
                 }
                 return;
             }
-            callback(this->m_handle, event_data);
+#ifdef GOW3_EMBEDDED_HOST
+            if(runtime_guest_stop_requested()) return;
+#endif
+            callback(handle, event_data);
         });
     KernelSignalRequest();
 

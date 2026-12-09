@@ -37,6 +37,9 @@ public:
     explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                         AmdGpu::Liverpool* liverpool);
     ~Rasterizer();
+#ifdef GOW3_EMBEDDED_HOST
+    bool StopAuxiliaryWorkersForHost();
+#endif
 
     [[nodiscard]] Runtime& GetRuntime() noexcept {
         return runtime;

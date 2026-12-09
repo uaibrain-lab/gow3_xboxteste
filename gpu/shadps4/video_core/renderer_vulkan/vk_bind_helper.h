@@ -38,6 +38,18 @@ public:
         }
     }
 
+#ifdef GOW3_EMBEDDED_HOST
+    void StopQuiescent() {
+        Join();
+        if(thread.joinable()) {
+            thread.request_stop();
+            posted.fetch_add(1,std::memory_order_seq_cst);
+            posted.notify_one();
+            thread.join();
+        }
+        running=false;
+    }
+#endif
     [[nodiscard]] bool Available() const noexcept {
         return running; // spartanport: not thread.joinable(), two system calls on Windows
     }

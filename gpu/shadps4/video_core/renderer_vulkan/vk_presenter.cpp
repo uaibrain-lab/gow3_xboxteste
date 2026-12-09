@@ -496,6 +496,12 @@ Presenter::~Presenter() {
     Check(draw_scheduler.CommandBuffer().reset());
     Check(present_scheduler.CommandBuffer().reset());
     Check(flip_scheduler.CommandBuffer().reset());
+#ifdef GOW3_EMBEDDED_HOST
+    // Last submit is finished. Do not keep callbacks referring to the
+    // rasterizer, which is destroyed before the scheduler members.
+    draw_scheduler.SetSubmitCallback({});
+    runtime.SetImageAccessHook(nullptr,nullptr);
+#endif
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {

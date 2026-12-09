@@ -127,6 +127,9 @@ public:
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
                            AmdGpu::Liverpool* liverpool, u32 sparse_page_shift);
     ~PipelineCache();
+#ifdef GOW3_EMBEDDED_HOST
+    void StopWorkersForHost();
+#endif
 
     /// Loads the pipelines of earlier sessions. spartanport: called by the presenter once the window
     /// can show a loading screen; `progress(done, total)` follows the pipelines read.
@@ -231,6 +234,9 @@ private:
     std::unique_ptr<AsyncCompiler> compiler, capture_compiler;
     std::vector<vk::UniquePipelineCache> worker_pipeline_caches;
     bool worker_caches_seeded = false;
+#ifdef GOW3_EMBEDDED_HOST
+    bool host_workers_stopped=false;
+#endif
     size_t driver_cache_size = 0; ///< pipeline_cache data size when last loaded or saved
     /// spartanport: SPARTAN_PARALLEL_WARMUP: WarmUp builds the cached pipelines on these threads.
     struct WarmupPool;
