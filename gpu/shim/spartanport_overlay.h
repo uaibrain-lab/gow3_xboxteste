@@ -22,6 +22,8 @@ namespace SpartanOverlay {
 
 /// Present thread, once: the ImGui context and its Vulkan backend.
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count);
+/// Before Init: keep only guest-required dialogs; the host owns menu UI.
+bool UseHostMenu();
 
 /// Window thread, for every SDL event: true when the menu consumed it.
 bool HandleEvent(const SDL_Event& event);

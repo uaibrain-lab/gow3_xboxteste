@@ -66,6 +66,8 @@ namespace {
 std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
 bool initialized = false;
 std::atomic<bool> menu_open{false};
+// Set before the renderer is initialized; the host owns all launcher UI.
+std::atomic<bool> host_owns_menu{false};
 bool r3_down = false, l2_down = false;
 std::atomic<bool> loading{false};
 std::string loading_label;
@@ -98,6 +100,7 @@ std::chrono::steady_clock::time_point last_present{};
 float frame_ms_avg = 0.0f;
 
 void SetOpen(bool value) {
+    if (value && host_owns_menu.load(std::memory_order_acquire)) return;
     if (menu_open.exchange(value) == value) {
         return;
     }
@@ -976,9 +979,20 @@ void ShowNotice(const std::string& text, int milliseconds) {
 }
 
 void CycleEngineFps() {
+    if (host_owns_menu.load(std::memory_order_acquire)) return;
     const int fps = SpartanSettings::CycleEngineFps();
     ShowNotice(fps ? "Engine frame rate: " + std::to_string(fps) + " FPS"
                    : std::string("Engine frame rate: 60 FPS only (no frame rate patch for this game build)"));
+}
+
+// Before Init only: preserve guest save/IME dialogs, suppress all motor-owned
+// settings, shortcuts and presentation diagnostics in the embedded host.
+bool UseHostMenu() {
+    std::scoped_lock lock{imgui_mutex};
+    if (initialized || menu_open) return false;
+    r3_down = l2_down = false;
+    host_owns_menu.store(true, std::memory_order_release);
+    return true;
 }
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
@@ -1056,7 +1070,8 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     }
     overlay_instance = &instance;
     initialized = true;
-    std::printf("Overlay: menu ready (Insert or R3+L2)\n");
+    std::printf("%s\n",host_owns_menu.load(std::memory_order_acquire) ?
+        "Overlay: guest dialogs ready (host owns menu)" : "Overlay: menu ready (Insert or R3+L2)");
 }
 
 void UpdateTextInput(SDL_Window* window) {
@@ -1152,6 +1167,7 @@ bool HandleEvent(const SDL_Event& event) {
     if (choice_active && !menu_open) {
         return HandleChoiceEvent(event);
     }
+    if (host_owns_menu.load(std::memory_order_acquire)) return false;
     ImGuiIO& io = ImGui::GetIO();
     const bool is_open = menu_open;
     switch (event.type) {
@@ -1297,6 +1313,8 @@ void SetLoadingLabel(const std::string& label) {
 }
 
 bool Visible() {
+    if (host_owns_menu.load(std::memory_order_acquire))
+        return initialized && (text_entry_active || choice_active || choice_retiring);
     const auto& s = SpartanSettings::Get();
     return initialized && (loading || background_total || menu_open || text_entry_active || choice_active ||
 #ifdef GOW3_UWP
@@ -1362,26 +1380,28 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     UpdateChoiceTextures();
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
+    if (!host_owns_menu.load(std::memory_order_acquire)) {
 #ifdef GOW3_UWP
-    Gow3Uwp::Overlay::Render(*overlay_instance);
+        Gow3Uwp::Overlay::Render(*overlay_instance);
 #endif
-    if (loading) {
-        LoadingScreen();
-    }
-    if (menu_open) {
-        Menu();
-    }
-    if (SpartanSettings::Get().show_fps && !menu_open) {
-        FpsCounter();
-    }
-    if (NoticeActive()) {
-        Notice();
-    }
-    if (!loading && !menu_open) {
-        HealthDisplay();
-    }
-    if (background_total && !loading && !menu_open) {
-        BackgroundLoading();
+        if (loading) {
+            LoadingScreen();
+        }
+        if (menu_open) {
+            Menu();
+        }
+        if (SpartanSettings::Get().show_fps && !menu_open) {
+            FpsCounter();
+        }
+        if (NoticeActive()) {
+            Notice();
+        }
+        if (!loading && !menu_open) {
+            HealthDisplay();
+        }
+        if (background_total && !loading && !menu_open) {
+            BackgroundLoading();
+        }
     }
     if (text_entry_active) {
         TextEntryBox();

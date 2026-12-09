@@ -306,6 +306,7 @@ extern "C" int spartanportgpu_init(const SpartanGpuConfig* config) {
 extern "C" int spartanportgpu_enable_embedded_window(void) {
     std::scoped_lock lock{g_window_mutex};
     if (g_window_ready || g_window_thread.joinable()) return 0;
+    if (!SpartanOverlay::UseHostMenu()) return 0;
     g_embedded_window=true;
     g_graphics_workers_stopped=false;
     return 1;

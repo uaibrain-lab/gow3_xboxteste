@@ -612,12 +612,13 @@ extern "C" int gow3_uwp_prepare_boot_plan(const char* dump,const char* engine_ro
     const char* resolution,Gow3BootPlan** out) {
     if(!out) return GOW3_PREPARE_INVALID_ARGUMENT;
     *out=nullptr;
-    if(!dump||!*dump||!engine_root||!*engine_root||!resolution||!known_resolution(resolution))
+    if(!dump||!*dump||!engine_root||!*engine_root||!resolution||!*resolution)
         return GOW3_PREPARE_INVALID_ARGUMENT;
 #ifndef GOW3_LINK_RENDERER
     return GOW3_PREPARE_RENDERER_UNAVAILABLE;
 #else
     try {
+        if(!known_resolution(resolution)) return GOW3_PREPARE_INVALID_ARGUMENT;
         const int result=gow3_uwp_prepare_selected_dump(dump,engine_root);
         if(result!=GOW3_PREPARE_OK) return result;
         const std::string root(engine_root);
