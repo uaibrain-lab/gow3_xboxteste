@@ -285,6 +285,9 @@ static ABI int32_t thread_once(int32_t *once,void (ABI *routine)(void)) {
     for (;;) {
         int32_t state=__atomic_load_n(once,__ATOMIC_ACQUIRE);
         if (state==1) return 0;
+#ifdef GOW3_EMBEDDED_HOST
+        if(runtime_guest_stop_requested()) return ERR(85);
+#endif
         if (state==0 && __atomic_compare_exchange_n(once,&state,2,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
             routine();
             __atomic_store_n(once,1,__ATOMIC_RELEASE);
@@ -293,7 +296,10 @@ static ABI int32_t thread_once(int32_t *once,void (ABI *routine)(void)) {
         sched_yield();
     }
 }
-static ABI int32_t posix_once(int32_t *once,void (ABI *routine)(void)) { return thread_once(once,routine) ? 22 : 0; }
+static ABI int32_t posix_once(int32_t *once,void (ABI *routine)(void)) {
+    const int32_t r=thread_once(once,routine);
+    return r ? (int32_t)((uint32_t)r&0xffff) : 0;
+}
 #define KEYS 256
 typedef void (ABI *KeyDestructor)(void *);
 static struct { int used; KeyDestructor destructor; } keys[KEYS];

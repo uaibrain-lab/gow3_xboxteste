@@ -54,6 +54,9 @@ typedef struct GuestThread {
     HANDLE native_exit; /* owned handle to the OS thread; survives pthread_detach */
     int host_detached; /* host callback thread explicitly relinquished its guest TLS */
     int native_reaped; /* joinable pthread has been joined by the coordinator */
+#ifdef GOW3_EMBEDDED_HOST
+    int join_in_progress;
+#endif
 #endif
     /* What the thread waits for (runtime_wait_begin), for runtime_wait_report. */
     const char *wait_kind;
@@ -599,6 +602,45 @@ static ABI int32_t thread_create(GuestThread **out,ThreadAttr **attr,GuestEntry 
 static ABI int32_t thread_join(GuestThread *t,void **result) {
     if (!find_thread(t) || t->host_owned) return ERR(3);
     if (t==current) return ERR(11);
+#ifdef GOW3_EMBEDDED_HOST
+    pthread_mutex_lock(&lock);
+    if(t->detached || t->joined || t->join_in_progress) {
+        pthread_mutex_unlock(&lock); return ERR(22);
+    }
+    t->join_in_progress=1;
+    pthread_mutex_unlock(&lock);
+    runtime_wait_begin("thread end",t->name,t,t,(uintptr_t)__builtin_return_address(0));
+    int32_t result_code=0;
+    for(;;) {
+        pthread_mutex_lock(&lock);
+        HANDLE native=t->native_exit;
+        int finished=t->finished;
+        pthread_mutex_unlock(&lock);
+        if(native) {
+            DWORD status=WaitForSingleObject(native,20);
+            if(status==WAIT_OBJECT_0) break;
+            if(status!=WAIT_TIMEOUT) { result_code=ERR(22); break; }
+        } else {
+            if(finished) { result_code=ERR(22); break; }
+            Sleep(20);
+        }
+        if(runtime_guest_stop_requested()) { result_code=ERR(85); break; }
+    }
+    if(!result_code) {
+        void *value=NULL;
+        if(pthread_join(t->host,&value)) result_code=ERR(22);
+    }
+    runtime_wait_end();
+    pthread_mutex_lock(&lock);
+    t->join_in_progress=0;
+    if(!result_code) {
+        t->joined=1;
+        ++joined_count;
+        if(result) *result=t->result;
+    }
+    pthread_mutex_unlock(&lock);
+    return result_code;
+#else
     if (t->detached || t->joined) return ERR(22);
     t->joined=1;
     void *value=NULL;
@@ -609,13 +651,25 @@ static ABI int32_t thread_join(GuestThread *t,void **result) {
     if (result) *result=t->result;
     pthread_mutex_lock(&lock); ++joined_count; pthread_mutex_unlock(&lock);
     return 0;
+#endif
 }
 static ABI int32_t thread_detach(GuestThread *t) {
     if (!find_thread(t)) return ERR(3);
+#ifdef GOW3_EMBEDDED_HOST
+    pthread_mutex_lock(&lock);
+    if(t->host_owned || t->detached || t->joined || t->join_in_progress) {
+        pthread_mutex_unlock(&lock); return ERR(22);
+    }
+    int e=pthread_detach(t->host);
+    if(!e) t->detached=1;
+    pthread_mutex_unlock(&lock);
+    return e ? ERR(22) : 0;
+#else
     if (t->detached) return ERR(22);
     t->detached=1;
     if (!t->host_owned) pthread_detach(t->host);
     return 0;
+#endif
 }
 static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     GuestThread *t=runtime_thread_current();
@@ -624,7 +678,13 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     /* No host unwinder: guest frames have no registered FDEs. */
     exit_longjmp(t);
 }
-static ABI int32_t thread_yield(void) { runtime_thread_count_yield(0); sched_yield(); return 0; }
+static ABI int32_t thread_yield(void) {
+    runtime_thread_count_yield(0);
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_guest_stop_requested()) return ERR(85);
+#endif
+    sched_yield(); return 0;
+}
 static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
     if (!find_thread(t)) return ERR(3);
     if (!prio) return ERR(22);
@@ -695,6 +755,26 @@ void runtime_thread_count_yield(int zero_sleep) {
     __atomic_fetch_add(zero_sleep ? &guest_zero_sleeps : &guest_yields,1,__ATOMIC_RELAXED);
 }
 static struct timespec session_start;
+#ifdef GOW3_EMBEDDED_HOST
+/* Do not reopen on a partially destroyed registry. Called exclusively
+ * after complete release, before installing a new guest TLS template. */
+int runtime_thread_reset_quiescent(void) {
+    pthread_mutex_lock(&lock);
+    int ok=thread_records_released && guest_admission_closed &&
+           !pending_guest_creates && !threads && !attributes &&
+           tls_slot==TLS_OUT_OF_INDEXES && !current;
+    if(ok) {
+        thread_records_released=0;
+        guest_admission_closed=0;
+        created=joined_count=exited=0;
+        __atomic_store_n(&guest_yields,0,__ATOMIC_RELAXED);
+        __atomic_store_n(&guest_zero_sleeps,0,__ATOMIC_RELAXED);
+        clock_gettime(CLOCK_MONOTONIC,&session_start);
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+#endif
 __attribute__((constructor)) static void mark_session_start(void) { clock_gettime(CLOCK_MONOTONIC,&session_start); }
 static double seconds_since(const struct timespec *t) {
     struct timespec now; clock_gettime(CLOCK_MONOTONIC,&now);

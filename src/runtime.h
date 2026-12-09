@@ -67,6 +67,8 @@ void runtime_thread_close_guest_admission(void);
 int runtime_request_guest_stop(void);
 int runtime_guest_stop_requested(void);
 int runtime_thread_all_drained(void);
+/* Only after complete release; no external callbacks or new starts. */
+int runtime_thread_reset_quiescent(void);
 /* Caller must prove every runtime/HLE caller quiescent first. */
 int runtime_mutex_release_quiescent(void);
 int runtime_rwlock_release_quiescent(void);
