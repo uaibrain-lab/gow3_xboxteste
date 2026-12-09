@@ -285,7 +285,13 @@ static ABI int32_t guest_sysctl(const int32_t *name,uint32_t namelen,void *old,u
     fprintf(stderr,"STOP: unsupported sysctl mib");
     for (uint32_t i=0;i<namelen && i<8;++i) fprintf(stderr," %d",name[i]);
     fputc('\n',stderr);
+#ifdef GOW3_EMBEDDED_HOST
+    /* An unknown MIB is a syscall error, not a fatal host event. */
+    *runtime_errno()=2; /* FreeBSD ENOENT */
+    return -1;
+#else
     exit(21);
+#endif
 }
 
 /* ---- pthread_once and thread-specific data ---- */

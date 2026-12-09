@@ -56,6 +56,8 @@ typedef struct GuestThread {
     int native_reaped; /* joinable pthread has been joined by the coordinator */
 #ifdef GOW3_EMBEDDED_HOST
     int join_in_progress;
+    int startup_state; /* 0 pending, 1 TLS + native handle ready, -1 failed */
+    int startup_admission; /* 0 pending parent, 1 run, -1 return without guest entry */
 #endif
 #endif
     /* What the thread waits for (runtime_wait_begin), for runtime_wait_report. */
@@ -523,11 +525,29 @@ static void *host_start(void *p) {
                          &native,SYNCHRONIZE,FALSE,0)) native=NULL;
     pthread_mutex_lock(&lock); t->native_exit=native; pthread_mutex_unlock(&lock);
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    // Do not execute a guest instruction until the creator has received a
+    // valid TLS attachment and an owned native-exit handle. Failure is a
+    // normal pthread_create error, never exit() on the new host thread.
+    const int ready=native && attach_checked(t);
+    __atomic_store_n(&t->startup_state,ready ? 1 : -1,__ATOMIC_RELEASE);
+    int admitted;
+    while (!(admitted=__atomic_load_n(&t->startup_admission,__ATOMIC_ACQUIRE))) Sleep(1);
+    if (ready && admitted>0) {
+        set_host_name(t->name);
+        set_host_priority(t->name,t->attr.prio);
+        if (!runtime_guest_stop_requested()) {
+            if (!exit_setjmp(t)) t->result=t->entry(t->argument);
+            runtime_thread_keys_cleanup();
+        }
+    }
+#else
     attach(t);
     set_host_name(t->name);
     set_host_priority(t->name,t->attr.prio);
     if (!exit_setjmp(t)) t->result=t->entry(t->argument);
     runtime_thread_keys_cleanup();
+#endif
 #ifdef GOW3_UWP
     runtime_thread_release_module_tls_current();
     /* TCB remains valid until every guest/HLE user has drained. */
@@ -570,8 +590,11 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     else pthread_attr_setstacksize(&host,stack_bytes);
 #endif
     publish(t);
-    /* Publish the handle before the thread can run and inspect itself. */
+    /* Embedded worker waits until the parent has validated startup and
+     * published its handle. Standalone retains original behavior. */
+#ifndef GOW3_EMBEDDED_HOST
     *out=t;
+#endif
     int e=pthread_create(&t->host,&host,host_start,t);
     pthread_attr_destroy(&host);
     if (e) {
@@ -589,6 +612,43 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
         fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21);
 #endif
     }
+#ifdef GOW3_EMBEDDED_HOST
+    int ready;
+    while (!(ready=__atomic_load_n(&t->startup_state,__ATOMIC_ACQUIRE))) Sleep(1);
+    pthread_mutex_lock(&lock);
+    const int canceled=guest_admission_closed || runtime_guest_stop_requested();
+    int admit=ready>0 && !canceled;
+    if (admit && t->detached && pthread_detach(t->host)) admit=0;
+    if (admit) {
+        *out=t;
+        ++created;
+        --pending_guest_creates;
+        __atomic_store_n(&t->startup_admission,1,__ATOMIC_RELEASE);
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    // No successful detach has occurred on this path. The record was never
+    // exposed to the guest. Join outside the registry lock before reclaiming.
+    t->detached=0;
+    __atomic_store_n(&t->startup_admission,-1,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&lock);
+    int joined_ok=pthread_join(t->host,NULL)==0;
+    pthread_mutex_lock(&lock);
+    if (joined_ok) {
+        GuestThread **at=&threads;
+        while (*at && *at!=t) at=&(*at)->next;
+        if (*at==t) *at=t->next;
+        if (t->native_exit) CloseHandle(t->native_exit);
+        _aligned_free(t->tls_block);
+        free(t);
+    }
+    --pending_guest_creates;
+    pthread_mutex_unlock(&lock);
+    *out=NULL;
+    // On failed join retain ownership for terminal drainage. Never detach
+    // or free a possibly live native worker.
+    return canceled ? ERR(85) : ERR(35);
+#else
     if (t->detached) pthread_detach(t->host);
     pthread_mutex_lock(&lock);
     ++created;
@@ -598,6 +658,7 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     pthread_mutex_unlock(&lock);
     printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
     return 0;
+#endif
 }
 static ABI int32_t thread_create(GuestThread **out,ThreadAttr **attr,GuestEntry entry,void *argument,const char *name) {
     return create(out,attr,entry,argument,name);
