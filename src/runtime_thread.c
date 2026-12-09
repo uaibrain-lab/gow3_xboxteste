@@ -109,6 +109,21 @@ void runtime_thread_drain_status(RuntimeThreadDrainStatus *out) {
     pthread_mutex_unlock(&lock);
 }
 
+#ifdef GOW3_EMBEDDED_HOST
+/* Observation only: unlike reaping, this retains all handles and TLS for
+ * the later ordered teardown. Caller excludes new external host callbacks. */
+int runtime_thread_all_drained(void) {
+    pthread_mutex_lock(&lock);
+    int ok=guest_admission_closed && !pending_guest_creates;
+    for(GuestThread *t=threads;ok && t;t=t->next) {
+        if(t->host_owned) ok=t->host_detached;
+        else ok=t->finished && t->native_exit &&
+            WaitForSingleObject(t->native_exit,0)==WAIT_OBJECT_0;
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+#endif
 /* Close tracking handles only after native exits are proven. This is NOT
  * permission to free guest TLS, joinable pthread state or host callbacks. */
 int runtime_thread_release_exit_tracking(void) {

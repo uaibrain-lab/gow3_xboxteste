@@ -8,8 +8,20 @@
 #include "core/libraries/libs.h"
 
 #include <string_view>
+#ifdef GOW3_EMBEDDED_HOST
+#include <atomic>
+extern "C" int runtime_guest_stop_requested(void);
+#endif
 
 namespace Libraries::AvPlayer {
+#ifdef GOW3_EMBEDDED_HOST
+// An unclosed player may still own guest allocator callbacks, even if its
+// decoders have ended. Never free its guest image on that basis alone.
+static std::atomic<unsigned> live_players{0};
+extern "C" int gow3_avplayer_quiescent(void) {
+    return live_players.load(std::memory_order_acquire)==0;
+}
+#endif
 
 s32 PS4_SYSV_ABI sceAvPlayerAddSource(AvPlayerHandle handle, const char* filename) {
     LOG_TRACE(Lib_AvPlayer, "filename = {}", filename);
@@ -45,6 +57,9 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
     if(Kernel::Thread::InWorker()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
 #endif
     delete handle;
+#ifdef GOW3_EMBEDDED_HOST
+    live_players.fetch_sub(1,std::memory_order_release);
+#endif
     return ORBIS_OK;
 }
 
@@ -120,7 +135,14 @@ AvPlayerHandle PS4_SYSV_ABI sceAvPlayerInit(AvPlayerInitData* data) {
         return nullptr;
     }
 
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_guest_stop_requested()) return nullptr;
+    auto* player=new AvPlayer(*data);
+    live_players.fetch_add(1,std::memory_order_release);
+    return player;
+#else
     return new AvPlayer(*data);
+#endif
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerInitEx(const AvPlayerInitDataEx* p_data, AvPlayerHandle* p_player) {
@@ -145,7 +167,13 @@ s32 PS4_SYSV_ABI sceAvPlayerInitEx(const AvPlayerInitDataEx* p_data, AvPlayerHan
     data.num_output_video_framebuffers = p_data->num_output_video_framebuffers;
     data.auto_start = p_data->auto_start;
 
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_guest_stop_requested()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     *p_player = new AvPlayer(data);
+#ifdef GOW3_EMBEDDED_HOST
+    live_players.fetch_add(1,std::memory_order_release);
+#endif
     return ORBIS_OK;
 }
 

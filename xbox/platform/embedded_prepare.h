@@ -43,6 +43,32 @@ int gow3_uwp_restore_boot_environment_quiescent(void);
 int gow3_uwp_run_prepared_plan(Gow3BootPlan *plan,int *loader_status);
 /* Requests cancellation of cooperative guest waits. Does not force termination. */
 int gow3_uwp_request_guest_stop(void);
+/* The release coordinator reports the first unfinished real resource stage.
+ * Requires main worker joined, no external HLE/host callbacks or diagnostic
+ * submissions, and every external copy producer flushed. Run off UI thread.
+ * Success is terminal teardown only; restart and launcher dispatch remain
+ * disabled until the engine's remaining globals can be reset safely. */
+enum Gow3ReleaseStage {
+    GOW3_RELEASE_GUEST_DRAIN=0,
+    GOW3_RELEASE_WINDOW_PUMP,
+    GOW3_RELEASE_GRAPHICS_WORKERS,
+    GOW3_RELEASE_KERNEL_SERVICE,
+    GOW3_RELEASE_SURFACE,
+    GOW3_RELEASE_DIAGNOSTICS,
+    GOW3_RELEASE_PAGER,
+    GOW3_RELEASE_RENDERER,
+    GOW3_RELEASE_EVENT_QUEUES,
+    GOW3_RELEASE_AUDIO,
+    GOW3_RELEASE_FILES,
+    GOW3_RELEASE_SAVEDATA,
+    GOW3_RELEASE_SYNC,
+    GOW3_RELEASE_LOADER,
+    GOW3_RELEASE_GUEST_MEMORY,
+    GOW3_RELEASE_WINDOW,
+    GOW3_RELEASE_ENVIRONMENT,
+    GOW3_RELEASE_COMPLETE
+};
+int gow3_uwp_release_session_quiescent(unsigned *pending_stage);
 #ifdef __cplusplus
 }
 #endif

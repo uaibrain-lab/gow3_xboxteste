@@ -773,9 +773,23 @@ extern "C" int gow3_uwp_restore_boot_environment_quiescent() {
 #ifdef GOW3_EMBEDDED_HOST
 extern "C" int runtime_request_guest_stop(void);
 extern "C" int runtime_guest_stop_requested(void);
+extern "C" int runtime_thread_all_drained(void);
+extern "C" int gow3_avplayer_quiescent(void);
+extern "C" int runtime_memory_stop_toggle_watcher(void);
+extern "C" int runtime_memory_stop_paging(void);
+extern "C" int runtime_audio_shutdown_quiescent(void);
+extern "C" int runtime_file_shutdown_quiescent(void);
+extern "C" int runtime_savedata_shutdown_quiescent(void);
+extern "C" int runtime_mutex_release_quiescent(void);
+extern "C" int runtime_rwlock_release_quiescent(void);
+extern "C" int runtime_sema_release_quiescent(void);
+extern "C" int gow3_probe_release_loader_quiescent(void);
+extern "C" int runtime_memory_release_guest_windows_quiescent(void);
 namespace {
 std::mutex embedded_run_mutex;
-enum class EmbeddedRunState { Idle, Starting, Running, Returned, Failed };
+enum class EmbeddedRunState { Idle, Starting, Running, Returned, Failed, ReleasePending, ReleasedTerminal };
+std::mutex embedded_release_mutex;
+unsigned embedded_release_stage=GOW3_RELEASE_GUEST_DRAIN;
 EmbeddedRunState embedded_run_state=EmbeddedRunState::Idle;
 }
 // Dedicated MTA worker only. The coordinator owns the plan and window.
@@ -824,8 +838,83 @@ extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status)
 }
 extern "C" int gow3_uwp_request_guest_stop() {
     std::lock_guard<std::mutex> guard(embedded_run_mutex);
-    if(embedded_run_state==EmbeddedRunState::Idle) return 0;
+    if(embedded_run_state==EmbeddedRunState::Idle ||
+       embedded_run_state==EmbeddedRunState::ReleasePending ||
+       embedded_run_state==EmbeddedRunState::ReleasedTerminal) return 0;
     return runtime_request_guest_stop();
+}
+
+// Internal one-shot coordinator. Caller has joined the main loader thread
+// and excluded all external callbacks, host diagnostics and submissions.
+// A blocked stage retains resources and may be retried, never fakes success.
+extern "C" int gow3_uwp_release_session_quiescent(unsigned* pending_stage) {
+    std::unique_lock<std::mutex> release_guard(embedded_release_mutex,std::try_to_lock);
+    if(!release_guard.owns_lock()) return 0;
+    {
+        std::lock_guard<std::mutex> guard(embedded_run_mutex);
+        if(embedded_run_state==EmbeddedRunState::ReleasedTerminal) {
+            if(pending_stage) *pending_stage=GOW3_RELEASE_COMPLETE;
+            return 1;
+        }
+        if(embedded_run_state!=EmbeddedRunState::Returned &&
+           embedded_run_state!=EmbeddedRunState::Failed &&
+           embedded_run_state!=EmbeddedRunState::ReleasePending) return 0;
+        embedded_run_state=EmbeddedRunState::ReleasePending;
+    }
+    try {
+        while(embedded_release_stage<GOW3_RELEASE_COMPLETE) {
+            if(pending_stage) *pending_stage=embedded_release_stage;
+            bool ok=false;
+            switch(embedded_release_stage) {
+            case GOW3_RELEASE_GUEST_DRAIN:
+                ok=runtime_request_guest_stop() &&
+                   runtime_thread_all_drained() && gow3_avplayer_quiescent();
+                break;
+            case GOW3_RELEASE_WINDOW_PUMP:
+                ok=spartanportgpu_stop_window_pump()!=0; break;
+            case GOW3_RELEASE_GRAPHICS_WORKERS:
+                ok=spartanportgpu_stop_graphics_workers()!=0; break;
+            case GOW3_RELEASE_KERNEL_SERVICE:
+                ok=spartanportgpu_stop_kernel_service()!=0; break;
+            case GOW3_RELEASE_SURFACE:
+                ok=spartanportgpu_release_host_surface()!=0; break;
+            case GOW3_RELEASE_DIAGNOSTICS:
+                ok=runtime_memory_stop_toggle_watcher()==0; break;
+            case GOW3_RELEASE_PAGER:
+                ok=runtime_memory_stop_paging()==0; break;
+            case GOW3_RELEASE_RENDERER:
+                ok=spartanportgpu_release_renderer_quiescent()!=0; break;
+            case GOW3_RELEASE_EVENT_QUEUES:
+                ok=spartanportgpu_release_kernel_queues_quiescent()!=0; break;
+            case GOW3_RELEASE_AUDIO:
+                ok=runtime_audio_shutdown_quiescent()!=0; break;
+            case GOW3_RELEASE_FILES:
+                ok=runtime_file_shutdown_quiescent()!=0; break;
+            case GOW3_RELEASE_SAVEDATA:
+                ok=runtime_savedata_shutdown_quiescent()!=0; break;
+            case GOW3_RELEASE_SYNC:
+                ok=runtime_mutex_release_quiescent() &&
+                   runtime_rwlock_release_quiescent() &&
+                   runtime_sema_release_quiescent();
+                break;
+            case GOW3_RELEASE_LOADER:
+                ok=gow3_probe_release_loader_quiescent()!=0; break;
+            case GOW3_RELEASE_GUEST_MEMORY:
+                ok=runtime_memory_release_guest_windows_quiescent()!=0; break;
+            case GOW3_RELEASE_WINDOW:
+                ok=gow3_uwp_unbind_host_window_quiescent()!=0; break;
+            case GOW3_RELEASE_ENVIRONMENT:
+                ok=gow3_uwp_restore_boot_environment_quiescent()!=0; break;
+            default: return 0;
+            }
+            if(!ok) return 0;
+            ++embedded_release_stage;
+        }
+        std::lock_guard<std::mutex> guard(embedded_run_mutex);
+        embedded_run_state=EmbeddedRunState::ReleasedTerminal;
+        if(pending_stage) *pending_stage=GOW3_RELEASE_COMPLETE;
+        return 1; // Terminal release, NOT permission to run another session.
+    } catch(...) { return 0; }
 }
 #endif
 
