@@ -2,7 +2,11 @@ cmake_minimum_required(VERSION 3.20)
 project(gow3_uwp LANGUAGES C CXX)
 option(GOW3_BUILD_GRAPHICS "Build the existing renderer for UWP" OFF)
 option(GOW3_LINK_RENDERER "Connect the existing renderer to the UWP loader" ON)
-option(GOW3_EMBEDDED_HOST "Build a static engine for an existing UWP host" OFF)
+option(GOW3_EMBEDDED_HOST "Build an engine for an existing UWP host" OFF)
+option(GOW3_EMBEDDED_DLL "Isolate the embedded engine's native symbols in a packaged DLL" OFF)
+if(GOW3_EMBEDDED_DLL AND NOT GOW3_EMBEDDED_HOST)
+  message(FATAL_ERROR "GOW3_EMBEDDED_DLL requires GOW3_EMBEDDED_HOST")
+endif()
 if(GOW3_EMBEDDED_HOST AND (NOT GOW3_BUILD_GRAPHICS OR NOT GOW3_LINK_RENDERER))
   message(FATAL_ERROR "Embedded GoW III requires the real UWP renderer")
 endif()
@@ -29,7 +33,15 @@ list(TRANSFORM GOW3_UWP_SOURCES PREPEND "${GOW3_ROOT}/src/")
 list(TRANSFORM GOW3_UWP_SOURCES APPEND ".c")
 set(GOW3_LOADER_SOURCES platform/main.cpp platform/prepare_game.cpp platform/runtime_compat.c platform/milestone_services.c ${GOW3_UWP_SOURCES})
 if(GOW3_EMBEDDED_HOST)
-  add_library(gow3_uwp STATIC ${GOW3_LOADER_SOURCES})
+  if(GOW3_EMBEDDED_DLL)
+    # Separate clang-cl build; no mixing the guest ABI or internal GPU/SDL
+    # symbols with Eden's MSVC objects. Export only the host C contract.
+    add_library(gow3_uwp SHARED ${GOW3_LOADER_SOURCES} platform/embedded.def)
+    set_target_properties(gow3_uwp PROPERTIES OUTPUT_NAME uaibrain_gow3_embedded WINDOWS_EXPORT_ALL_SYMBOLS OFF)
+    target_link_options(gow3_uwp PRIVATE /APPCONTAINER /HIGHENTROPYVA:NO /OPT:REF)
+  else()
+    add_library(gow3_uwp STATIC ${GOW3_LOADER_SOURCES})
+  endif()
   add_library(gow3::embedded ALIAS gow3_uwp)
   target_compile_definitions(gow3_uwp PRIVATE GOW3_EMBEDDED_HOST)
   # The host owns its executable, manifest, CoreWindow and linker settings.
@@ -120,6 +132,11 @@ endif()
 if(GOW3_EMBEDDED_HOST)
   # Stage only runtime dependencies and corresponding attribution. Never stage
   # an engine executable, static archive, standalone manifest or game content.
+  if(GOW3_EMBEDDED_DLL)
+    add_custom_command(TARGET gow3_uwp POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${GOW3_LAYOUT}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:gow3_uwp>" "${GOW3_LAYOUT}/uaibrain_gow3_embedded.dll")
+  endif()
   add_custom_command(TARGET gow3_uwp POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${GOW3_LAYOUT}/ThirdParty" "${GOW3_LAYOUT}/Patches"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_ROOT}/patches/CUSA01623.xml" "${GOW3_LAYOUT}/Patches"

@@ -812,6 +812,8 @@ extern "C" int gow3_probe_release_loader_quiescent(void);
 extern "C" int runtime_memory_release_guest_windows_quiescent(void);
 extern "C" int runtime_memory_reset_low_cursor_quiescent(void);
 
+extern "C" unsigned gow3_uwp_embedded_abi_version(void) { return 1; }
+
 // Dedicated MTA worker only. The coordinator owns the plan and window.
 // A returned worker is NOT permission to restore the library.
 extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status) {
