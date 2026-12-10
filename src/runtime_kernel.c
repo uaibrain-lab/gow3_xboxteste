@@ -185,9 +185,13 @@ static ABI int32_t get_pid(void) { return 1000; }
 static ABI int32_t yield(void) { runtime_thread_count_yield(0); sched_yield(); return 0; }
 static ABI __attribute__((noreturn)) void hard_exit(int status) {
     printf("Runtime: guest requested _exit(%d)\n",status);
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_guest_process_exit(status);
+#else
     runtime_report();
     fflush(stdout);
     _exit(status);
+#endif
 }
 static ABI __attribute__((noreturn)) void raise_exception(uint32_t code,uint64_t argument) {
     fprintf(stderr,"STOP: guest raised debug exception code=0x%x argument=0x%llx\n",code,(unsigned long long)argument);

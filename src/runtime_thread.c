@@ -56,6 +56,7 @@ typedef struct GuestThread {
     int native_reaped; /* joinable pthread has been joined by the coordinator */
 #ifdef GOW3_EMBEDDED_HOST
     int join_in_progress;
+    int exit_boundary_armed; /* accessed exclusively by owning native thread */
     int startup_state; /* 0 pending, 1 TLS + native handle ready, -1 failed */
     int startup_admission; /* 0 pending parent, 1 run, -1 return without guest entry */
 #endif
@@ -537,8 +538,13 @@ static void *host_start(void *p) {
         set_host_name(t->name);
         set_host_priority(t->name,t->attr.prio);
         if (!runtime_guest_stop_requested()) {
+            t->exit_boundary_armed=1;
             if (!exit_setjmp(t)) t->result=t->entry(t->argument);
-            runtime_thread_keys_cleanup();
+            t->exit_boundary_armed=0;
+            /* On process stop, the guest's destructors may call already
+             * canceled imports or re-enter exit. Drop keys in ordered teardown. */
+            if (!runtime_guest_stop_requested()) runtime_thread_keys_cleanup();
+            else runtime_thread_clear_key_values_current();
         }
     }
 #else
@@ -735,12 +741,29 @@ static ABI int32_t thread_detach(GuestThread *t) {
     return 0;
 #endif
 }
+#ifdef GOW3_EMBEDDED_HOST
+void runtime_thread_exit_guest_current(void *value) {
+    GuestThread *t=current;
+    if (!t || t->host_owned || !t->exit_boundary_armed) return;
+    t->result=value;
+    exit_longjmp(t);
+}
+#endif
 static ABI __attribute__((noreturn)) void thread_exit(void *value) {
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_thread_exit_guest_current(value);
+    /* Main is the only host-owned thread with an explicit native entry
+     * boundary; callback threads must never jump through their owner. */
+    gow3_probe_exit_main(0);
+    fputs("STOP: pthread_exit outside guest entry boundary\n",stderr);
+    abort();
+#else
     GuestThread *t=runtime_thread_current();
     if (t->host_owned) { fputs("STOP: pthread_exit on host-owned/main thread\n",stderr); exit(21); }
     t->result=value;
     /* No host unwinder: guest frames have no registered FDEs. */
     exit_longjmp(t);
+#endif
 }
 static ABI int32_t thread_yield(void) {
     runtime_thread_count_yield(0);

@@ -74,6 +74,14 @@ void runtime_thread_close_guest_admission(void);
 /* Cooperative stop, not thread termination. Cleanup/unlock remain legal. */
 int runtime_request_guest_stop(void);
 int runtime_guest_stop_requested(void);
+/* Explicit nonreturning guest exit only. Never called by the host's asynchronous stop request. */
+__attribute__((noreturn)) void runtime_guest_process_exit(int status);
+/* Dedicated loader-owned native entry boundary. Returns only when not armed on this thread. */
+void gow3_probe_exit_main(int status);
+/* Explicit exit of a guest-created thread; returns only outside its armed entry boundary. */
+void runtime_thread_exit_guest_current(void *value);
+/* First explicit guest process exit status, recorded until successful rearm. */
+int runtime_guest_exit_status(int *status);
 void runtime_guest_stop_clear_quiescent(void);
 /* Reset the guest process epoch on its exclusive boot worker, before native calls. */
 int runtime_kernel_begin_session(void);

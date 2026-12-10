@@ -56,6 +56,16 @@ int vulkan_smoke(void);
 /* Loader-owned C frames only. Never unwind through an arbitrary guest or
  * C++ callback. Disarmed before the first native module initializer. */
 static _Thread_local spartanport_jmp_buf *bootstrap_recovery;
+/* Distinct from bootstrap recovery. Only explicit nonreturning guest exit
+ * on the dedicated native loader thread can return through this boundary. */
+static _Thread_local spartanport_jmp_buf *main_exit_recovery;
+static _Thread_local int main_exit_status;
+void gow3_probe_exit_main(int status) {
+    if (!main_exit_recovery) return;
+    main_exit_status=status;
+    runtime_request_guest_stop();
+    spartanport_longjmp(*main_exit_recovery,1);
+}
 #endif
 static _Noreturn void fail(const char *message) {
     fprintf(stderr, "ERROR: %s\n", message);
@@ -1346,6 +1356,19 @@ int main(int argc, char **argv) {
 #ifdef GOW3_EMBEDDED_HOST
     if (runtime_guest_stop_requested()) return 20;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    /* Establish the guest-specific exit boundary before module init and entry,
+     * but do not arm it around the loader's allocation/protection operations. */
+    spartanport_jmp_buf native_exit;
+    main_exit_status=0;
+    if (spartanport_setjmp(native_exit)) {
+        main_exit_recovery=NULL;
+        runtime_thread_close_guest_admission();
+        runtime_thread_clear_key_values_current();
+        return main_exit_status;
+    }
+    main_exit_recovery=&native_exit;
+#endif
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
             int init_executable=0;
@@ -1403,8 +1426,9 @@ int main(int argc, char **argv) {
     /* A natural return from the native entry is NOT a successful stop.
      * The main worker may now return to the coordinator, but other guest
      * threads can still be alive. Never grant permission to restore the UI. */
+    main_exit_recovery=NULL;
     runtime_thread_close_guest_admission();
-    if (native_libc) runtime_thread_keys_cleanup();
+    if (native_libc && !runtime_guest_stop_requested()) runtime_thread_keys_cleanup();
     return 20;
 #else
     fail("entry unexpectedly returned");
@@ -1416,13 +1440,14 @@ int main(int argc, char **argv) {
  * explicit loader bootstrap failures only. Neither guest exit nor a host
  * stop request may jump here while native/HLE code is executing. */
 int gow3_probe_main(int argc,char **argv) {
-    if (bootstrap_recovery || loader_released || argc<2 || !argv || runtime_guest_stop_requested()) return 20;
+    if (bootstrap_recovery || main_exit_recovery || loader_released || argc<2 || !argv || runtime_guest_stop_requested()) return 20;
     spartanport_jmp_buf recovery;
     bootstrap_recovery=&recovery;
     int result;
     if (spartanport_setjmp(recovery)==0) result=probe_run(argc,argv);
     else result=1;
     bootstrap_recovery=NULL;
+    main_exit_recovery=NULL;
     runtime_thread_close_guest_admission();
     if (!runtime_thread_detach_host_current()) return 22;
     return result;
@@ -1481,7 +1506,7 @@ int gow3_probe_release_loader_quiescent(void) {
 int gow3_probe_reset_loader_quiescent(void) {
     if (!runtime_guest_stop_requested() || !loader_released || loader_veh ||
         image || names || isa_table || loader_map_count || loader_heap_count ||
-        import_count || module_count || entered_game || gpu_enabled || bootstrap_recovery) return 0;
+        import_count || module_count || entered_game || gpu_enabled || bootstrap_recovery || main_exit_recovery) return 0;
     for (size_t i=0;i<sizeof(loader_files)/sizeof(loader_files[0]);++i)
         if (loader_files[i]) return 0;
     loader_released=0;

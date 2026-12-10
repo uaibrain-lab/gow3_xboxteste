@@ -3,6 +3,20 @@
 #include "runtime.h"
 #ifdef GOW3_EMBEDDED_HOST
 static int guest_stop_requested;
+static int guest_exit_status_set, guest_exit_status_value;
+/* 0 empty, 1 publishing, 2 published. The first process exit wins. */
+static void remember_guest_exit(int status) {
+    int expected=0;
+    if (__atomic_compare_exchange_n(&guest_exit_status_set,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        guest_exit_status_value=status;
+        __atomic_store_n(&guest_exit_status_set,2,__ATOMIC_RELEASE);
+    }
+}
+int runtime_guest_exit_status(int *status) {
+    if (__atomic_load_n(&guest_exit_status_set,__ATOMIC_ACQUIRE)!=2) return 0;
+    if (status) *status=guest_exit_status_value;
+    return 1;
+}
 int runtime_guest_stop_requested(void) {
     return __atomic_load_n(&guest_stop_requested,__ATOMIC_ACQUIRE);
 }
@@ -14,7 +28,20 @@ int runtime_request_guest_stop(void) {
 /* The coordinator serializes all callers and publishes Idle only after
  * every rearm stage and guest-admission operation succeeded. */
 void runtime_guest_stop_clear_quiescent(void) {
+    guest_exit_status_value=0;
+    __atomic_store_n(&guest_exit_status_set,0,__ATOMIC_RELEASE);
     __atomic_store_n(&guest_stop_requested,0,__ATOMIC_RELEASE);
+}
+/* The normal PS4 exit ABI is nonreturning. Redirect only explicit guest exit
+ * on a dedicated guest execution thread; never jump out of arbitrary HLE
+ * worker callbacks. An unknown context remains a fatal unsupported path. */
+__attribute__((noreturn)) void runtime_guest_process_exit(int status) {
+    remember_guest_exit(status);
+    runtime_request_guest_stop();
+    gow3_probe_exit_main(status);
+    runtime_thread_exit_guest_current((void*)(intptr_t)status);
+    fputs("STOP: guest process exit outside a supported native entry boundary\n",stderr);
+    abort();
 }
 #endif
 #include "gpu/spartanportgpu.h"
@@ -239,9 +266,15 @@ static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
 static ABI size_t guest_strlen(const char *text) { return strlen(text); }
 static ABI __attribute__((noreturn)) void guest_libc_exit(int status) {
     printf("Runtime: guest requested exit(%d)\n", status);
+#ifdef GOW3_EMBEDDED_HOST
+    /* Do not execute process-wide guest destructors while other guest
+     * threads are live. The ordered session coordinator owns teardown. */
+    runtime_guest_process_exit(status);
+#else
     runtime_finalize(NULL);
     runtime_report();
     exit(status);
+#endif
 }
 /* Imports are spelled NID#library by link_modules.py, the same for every game. libScePosix
  * exports libkernel's symbols with the same contracts, so both share the libkernel key. */

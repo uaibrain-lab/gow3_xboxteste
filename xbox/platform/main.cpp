@@ -787,6 +787,7 @@ extern "C" int gow3_uwp_restore_boot_environment_quiescent() {
 #ifdef GOW3_EMBEDDED_HOST
 extern "C" int runtime_request_guest_stop(void);
 extern "C" int runtime_guest_stop_requested(void);
+extern "C" int runtime_guest_exit_status(int* status);
 extern "C" void runtime_guest_stop_clear_quiescent(void);
 extern "C" int gow3_probe_reset_loader_quiescent(void);
 extern "C" int runtime_memory_reset_guest_windows_quiescent(void);
@@ -856,6 +857,8 @@ extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status)
         runtime_memory_start_paging();
         *loader_status=gow3_probe_main(static_cast<int>(plan->arguments.size()),args.data());
         runtime_request_guest_stop();
+        int explicit_status=0;
+        if (runtime_guest_exit_status(&explicit_status)) *loader_status=explicit_status;
         std::lock_guard<std::mutex> guard(embedded_run_mutex);
         embedded_run_state=EmbeddedRunState::Returned;
         return 1;
