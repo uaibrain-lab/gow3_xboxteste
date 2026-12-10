@@ -1356,19 +1356,6 @@ int main(int argc, char **argv) {
 #ifdef GOW3_EMBEDDED_HOST
     if (runtime_guest_stop_requested()) return 20;
 #endif
-#ifdef GOW3_EMBEDDED_HOST
-    /* Establish the guest-specific exit boundary before module init and entry,
-     * but do not arm it around the loader's allocation/protection operations. */
-    spartanport_jmp_buf native_exit;
-    main_exit_status=0;
-    if (spartanport_setjmp(native_exit)) {
-        main_exit_recovery=NULL;
-        runtime_thread_close_guest_admission();
-        runtime_thread_clear_key_values_current();
-        return main_exit_status;
-    }
-    main_exit_recovery=&native_exit;
-#endif
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
             int init_executable=0;
@@ -1393,7 +1380,18 @@ int main(int argc, char **argv) {
 #endif
             printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);
             typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
+#ifdef GOW3_EMBEDDED_HOST
+            spartanport_jmp_buf module_exit;
+            if (spartanport_setjmp(module_exit)) {
+                main_exit_recovery=NULL;
+                return main_exit_status;
+            }
+            main_exit_recovery=&module_exit;
+#endif
             int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
+#ifdef GOW3_EMBEDDED_HOST
+            main_exit_recovery=NULL;
+#endif
             printf("Module %" PRIu64 " initializer returned %d\n",m,result);
             if (result) {
 #ifdef GOW3_EMBEDDED_HOST
@@ -1414,7 +1412,20 @@ int main(int argc, char **argv) {
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
 #ifdef _WIN32
     typedef void (ABI *Entry)(void *, void (ABI *)(void));
+#ifdef GOW3_EMBEDDED_HOST
+    spartanport_jmp_buf entry_exit;
+    if (spartanport_setjmp(entry_exit)) {
+        main_exit_recovery=NULL;
+        runtime_thread_close_guest_admission();
+        runtime_thread_clear_key_values_current();
+        return main_exit_status;
+    }
+    main_exit_recovery=&entry_exit;
+#endif
     ((Entry)(image + entry))(&params, guest_exit);
+#ifdef GOW3_EMBEDDED_HOST
+    main_exit_recovery=NULL;
+#endif
 #else
     /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
     enum { MAIN_STACK=8*1024*1024 };

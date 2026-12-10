@@ -1,6 +1,8 @@
 /* Narrow, explicit PS4 libc contracts. No automatic success stubs. */
 #define _CRT_RAND_S
 #include "runtime.h"
+#include <stdio.h>
+#include <stdlib.h>
 #ifdef GOW3_EMBEDDED_HOST
 static int guest_stop_requested;
 static int guest_exit_status_set, guest_exit_status_value;
@@ -45,8 +47,6 @@ __attribute__((noreturn)) void runtime_guest_process_exit(int status) {
 }
 #endif
 #include "gpu/spartanportgpu.h"
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <sched.h>
