@@ -43,7 +43,13 @@ static int ReadGamepad(uint32_t* buttons,uint8_t axes[6]) {
     }
 }
 extern "C" int gow3_uwp_gamepad(uint32_t* buttons,uint8_t axes[6]) {
-    return ReadGamepad(buttons,axes);
+    const int connected=ReadGamepad(buttons,axes);
+#ifdef GOW3_EMBEDDED_HOST
+    // Reserve the host chord; retain the native View pause on single press.
+    constexpr uint32_t chord=0x80000008u;
+    if (connected && (*buttons&chord)==chord) *buttons &= ~chord;
+#endif
+    return connected;
 }
 extern "C" int gow3_uwp_dialog_gamepad(uint32_t* buttons,uint8_t axes[6]) {
     return ReadGamepad(buttons,axes);

@@ -8,3 +8,5 @@ EXPORTS
     gow3_uwp_request_guest_stop
     gow3_uwp_release_session_quiescent
     gow3_uwp_rearm_session_quiescent
+    gow3_uwp_toggle_host_exit_menu
+    gow3_uwp_host_exit_menu_state

@@ -81,6 +81,11 @@ struct ScopedOverlayContext {
 std::atomic<bool> menu_open{false};
 // Set before the renderer is initialized; the host owns all launcher UI.
 std::atomic<bool> host_owns_menu{false};
+#ifdef GOW3_EMBEDDED_HOST
+// 0 closed, 1 confirmation, 2 accepted (capture persists until teardown).
+std::atomic<int> host_exit_menu{0};
+bool host_exit_drawn=false; // protected by imgui_mutex
+#endif
 bool r3_down = false, l2_down = false;
 std::atomic<bool> loading{false};
 std::string loading_label;
@@ -1008,6 +1013,19 @@ bool UseHostMenu() {
     return true;
 }
 
+#ifdef GOW3_EMBEDDED_HOST
+int ToggleHostExitMenu() {
+    std::scoped_lock lock{imgui_mutex};
+    if (!host_owns_menu || !initialized || !overlay_context || choice_active || text_entry_active)
+        return 0;
+    if (host_exit_menu == 2) return 0;
+    host_exit_menu = host_exit_menu == 1 ? 0 : 1;
+    host_exit_drawn = false;
+    return 1;
+}
+int HostExitMenuState() { return host_exit_menu.load(std::memory_order_acquire); }
+#endif
+
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
     std::scoped_lock lock{imgui_mutex};
     if (initialized) {
@@ -1118,6 +1136,7 @@ void ShutdownQuiescent() {
         notice_text.clear(); notice_until=0;
     }
     menu_open=false; r3_down=l2_down=dirty=false; requested_tab=-1;
+    host_exit_menu=0; host_exit_drawn=false;
     base_scale=1.0f; last_present={}; frame_ms_avg=0.0f;
     overlay_instance=nullptr;
     initialized=false;
@@ -1218,6 +1237,19 @@ bool HandleEvent(const SDL_Event& event) {
         return false;
     }
     ScopedOverlayContext context(overlay_context);
+#ifdef GOW3_EMBEDDED_HOST
+    if (host_exit_menu != 0) {
+        if (host_exit_menu == 1 && (choice_active || text_entry_active)) {
+            host_exit_menu=0; host_exit_drawn=false;
+        } else {
+            if (host_exit_menu == 1 && host_exit_drawn && event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                if (event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) host_exit_menu=0;
+                else if (event.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) host_exit_menu=2;
+            }
+            return true;
+        }
+    }
+#endif
     if (choice_active && !menu_open) {
         return HandleChoiceEvent(event);
     }
@@ -1368,7 +1400,11 @@ void SetLoadingLabel(const std::string& label) {
 
 bool Visible() {
     if (host_owns_menu.load(std::memory_order_acquire))
-        return initialized && (text_entry_active || choice_active || choice_retiring);
+        return initialized && (text_entry_active || choice_active || choice_retiring
+#ifdef GOW3_EMBEDDED_HOST
+                               || host_exit_menu != 0
+#endif
+        );
     const auto& s = SpartanSettings::Get();
     return initialized && (loading || background_total || menu_open || text_entry_active || choice_active ||
 #ifdef GOW3_UWP
@@ -1379,7 +1415,11 @@ bool Visible() {
 }
 
 bool CapturesInput() {
-    return menu_open || text_entry_active || choice_active;
+    return menu_open || text_entry_active || choice_active
+#ifdef GOW3_EMBEDDED_HOST
+        || host_exit_menu != 0
+#endif
+        ;
 }
 
 void BeginChoice(const std::string& title, const std::vector<std::string>& items,
@@ -1459,10 +1499,48 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
             BackgroundLoading();
         }
     }
-    if (text_entry_active) {
+#ifdef GOW3_EMBEDDED_HOST
+    if (host_exit_menu == 1 && (choice_active || text_entry_active)) {
+        host_exit_menu=0; host_exit_drawn=false;
+    }
+    if (host_exit_menu != 0) {
+        const auto* viewport=ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x*0.5f,
+                                      viewport->WorkPos.y + viewport->WorkSize.y*0.5f),
+                                ImGuiCond_Always, ImVec2(0.5f,0.5f));
+        ImGui::SetNextWindowSize(ImVec2(std::min(620.0f*base_scale, viewport->WorkSize.x*0.9f),0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding,18.0f*base_scale);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(24*base_scale,24*base_scale));
+        ImGui::Begin("##arara_exit",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoInputs|
+                      ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::TextUnformatted("Arara");
+        ImGui::Separator();
+        if (host_exit_menu == 1) {
+            ImGui::TextUnformatted("Voltar para a biblioteca?");
+            ImGui::TextWrapped("O jogo pode continuar em segundo plano. O progresso nao salvo pode ser perdido.");
+            ImGui::Spacing();
+            ImGui::TextUnformatted("A  Confirmar       B  Continuar");
+            host_exit_drawn=true;
+        } else {
+            ImGui::TextUnformatted("Encerrando jogo...");
+            ImGui::TextWrapped("Aguarde a liberacao dos recursos.");
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    }
+#endif
+    if (text_entry_active && 
+#ifdef GOW3_EMBEDDED_HOST
+        host_exit_menu != 2 &&
+#endif
+        true) {
         TextEntryBox();
     }
-    if (choice_active && !menu_open) {
+    if (choice_active && !menu_open
+#ifdef GOW3_EMBEDDED_HOST
+        && host_exit_menu != 2
+#endif
+    ) {
         ChoiceBox();
     }
     ImGui::Render();

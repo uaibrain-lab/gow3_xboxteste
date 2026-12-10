@@ -813,6 +813,15 @@ extern "C" int runtime_memory_release_guest_windows_quiescent(void);
 extern "C" int runtime_memory_reset_low_cursor_quiescent(void);
 
 extern "C" unsigned gow3_uwp_embedded_abi_version(void) { return 1; }
+extern "C" int spartanportgpu_toggle_host_exit_menu(void);
+extern "C" int spartanportgpu_host_exit_menu_state(void);
+extern "C" int gow3_uwp_toggle_host_exit_menu(void) {
+    std::lock_guard<std::mutex> guard(embedded_run_mutex);
+    return embedded_run_state==EmbeddedRunState::Running ? spartanportgpu_toggle_host_exit_menu() : 0;
+}
+extern "C" int gow3_uwp_host_exit_menu_state(void) {
+    return spartanportgpu_host_exit_menu_state();
+}
 
 // Dedicated MTA worker only. The coordinator owns the plan and window.
 // A returned worker is NOT permission to restore the library.

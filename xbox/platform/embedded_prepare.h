@@ -10,6 +10,9 @@ extern "C" {
 /* ABI is versioned independently of the standalone program. The DLL is
  * retained for the host process lifetime; never unload live engine code. */
 unsigned gow3_uwp_embedded_abi_version(void);
+/* UI thread: toggle confirmation; poll 0 closed, 1 open, 2 confirmed. */
+int gow3_uwp_toggle_host_exit_menu(void);
+int gow3_uwp_host_exit_menu_state(void);
 enum Gow3PrepareStatus {
     GOW3_PREPARE_OK = 0,
     GOW3_PREPARE_INVALID_ARGUMENT = 1,
