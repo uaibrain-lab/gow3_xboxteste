@@ -703,6 +703,20 @@ static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, vo
 }
 static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
+#ifdef GOW3_EMBEDDED_HOST
+    /* Batch calls bypass the public map/protect wrappers. Flag executable
+     * mappings before taking the VM lock (same lock order as other APIs).
+     * Conservatively reject the batch when terminal stop has begun. */
+    for (int i=0;i<count;++i) {
+        const BatchEntry *e=&entries[i];
+        if ((e->operation==0 || e->operation==2 ||
+             e->operation==3 || e->operation==4) &&
+            ((uint8_t)e->prot&4) && !runtime_stop_note_dynamic_exec()) {
+            if(processed) *processed=0;
+            return INVALID;
+        }
+    }
+#endif
     int32_t result=0; int done=0;
     write_lock();
     for (; done<count; ++done) {
