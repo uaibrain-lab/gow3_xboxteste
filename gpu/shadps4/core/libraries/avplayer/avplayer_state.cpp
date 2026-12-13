@@ -6,6 +6,7 @@
 #include "common/thread.h"
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_state.h"
+#include <stdexcept>
 #include "../../../../../src/guest_boundary.h"
 #include "core/libraries/kernel/process.h"
 
@@ -315,7 +316,12 @@ void AvPlayerState::WarningEvent(s32 id) {
 
 // Called inside GAME thread
 void AvPlayerState::StartControllerThread() {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!m_controller_thread.Run([this](std::stop_token stop) { this->AvControllerThread(stop); }))
+        throw std::runtime_error("AVPlayer controller startup failed");
+#else
     m_controller_thread.Run([this](std::stop_token stop) { this->AvControllerThread(stop); });
+#endif
 }
 
 // Called inside GAME thread

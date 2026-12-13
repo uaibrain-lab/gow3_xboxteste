@@ -321,9 +321,20 @@ bool AvPlayerSource::Start() {
     }
 #ifdef GOW3_EMBEDDED_HOST
     // Publish both decoder completions before demux can reach EOF.
-    m_video_decoder_thread.Run([this](std::stop_token stop) { this->VideoDecoderThread(stop); });
-    m_audio_decoder_thread.Run([this](std::stop_token stop) { this->AudioDecoderThread(stop); });
-    m_demuxer_thread.Run([this](std::stop_token stop) { this->DemuxerThread(stop); });
+    if(!m_video_decoder_thread.Run([this](std::stop_token stop) { this->VideoDecoderThread(stop); }) ||
+       !m_audio_decoder_thread.Run([this](std::stop_token stop) { this->AudioDecoderThread(stop); }) ||
+       !m_demuxer_thread.Run([this](std::stop_token stop) { this->DemuxerThread(stop); })) {
+        m_demuxer_thread.RequestStop();
+        m_video_decoder_thread.RequestStop();
+        m_audio_decoder_thread.RequestStop();
+        m_demuxer_thread.Join();
+        m_video_decoder_thread.Join();
+        m_audio_decoder_thread.Join();
+        m_video_buffers.Clear(); m_audio_buffers.Clear();
+        m_video_packets.Clear(); m_audio_packets.Clear();
+        m_video_frames.Clear(); m_audio_frames.Clear();
+        return false;
+    }
 #else
     m_demuxer_thread.Run([this](std::stop_token stop) { this->DemuxerThread(stop); });
     m_video_decoder_thread.Run([this](std::stop_token stop) { this->VideoDecoderThread(stop); });

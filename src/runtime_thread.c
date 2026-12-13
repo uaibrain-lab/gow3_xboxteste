@@ -190,8 +190,26 @@ static int set_gs(void *base) {
 }
 #define tls_block_alloc(size) aligned_alloc(64,size)
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+/* The game packs stack addresses in 40 bits. Check the actual native stack,
+ * not the preferred image base or the DLL's ignored PE stack settings. */
+static int guest_stack_address_valid(void) {
+    const NT_TIB *tib=(const NT_TIB*)NtCurrentTeb();
+    const uintptr_t top=(uintptr_t)tib->StackBase;
+    const uintptr_t bottom=(uintptr_t)tib->StackLimit;
+    if(bottom>=top || top>UINT64_C(0x10000000000)) {
+        fprintf(stderr,"STOP: native guest stack outside 40-bit range (%p..%p)\n",
+                (void*)bottom,(void*)top);
+        return 0;
+    }
+    return 1;
+}
+#endif
 /* Build TCB/static TLS for the calling host thread and point GS at it. */
 static int attach_checked(GuestThread *t) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!guest_stack_address_valid()) return 0;
+#endif
     uint64_t offset=tls_offset();
     size_t total=offset+256;
     unsigned char *block=tls_block_alloc((total+63)&~(size_t)63);
@@ -240,6 +258,39 @@ GuestThread *runtime_thread_current(void) {
 }
 /* Host threads that call guest code (HLE decoders invoking guest callbacks) need
  * a TCB/TLS like guest threads; the record lives until process exit. */
+#ifdef GOW3_EMBEDDED_HOST
+/* Reserve admission before allocating TLS. The drain gate cannot pass
+ * while a callback worker is between creation and registry publication. */
+int runtime_thread_attach_host_checked(const char *name) {
+    if(current) return !runtime_guest_stop_requested();
+    pthread_mutex_lock(&lock);
+    if(guest_admission_closed || thread_records_released || runtime_guest_stop_requested()) {
+        pthread_mutex_unlock(&lock); return 0;
+    }
+    ++pending_guest_creates;
+    pthread_mutex_unlock(&lock);
+    GuestThread *t=new_thread();
+    int ready=0;
+    if(t) {
+        t->host=pthread_self(); t->host_owned=1;
+        snprintf(t->name,sizeof(t->name),"%s",name ? name : "host");
+        ready=attach_checked(t);
+    }
+    pthread_mutex_lock(&lock);
+    if(ready) { t->next=threads; threads=t; }
+    --pending_guest_creates;
+    const int admit=ready && !guest_admission_closed && !runtime_guest_stop_requested();
+    pthread_mutex_unlock(&lock);
+    if(!ready) { free(t); return 0; }
+    if(!admit) {
+        /* Publish and relinquish TLS on this thread, never let the
+         * coordinator free an unregistered active attachment. */
+        runtime_thread_detach_host_current();
+        return 0;
+    }
+    return 1;
+}
+#endif
 void runtime_thread_attach_host(const char *name) {
     GuestThread *t=runtime_thread_current();
     snprintf(t->name,sizeof(t->name),"%s",name ? name : "host");

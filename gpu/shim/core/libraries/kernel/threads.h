@@ -15,6 +15,10 @@
 #endif
 
 extern "C" void runtime_thread_attach_host(const char* name);
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_thread_attach_host_checked(const char* name);
+extern "C" int runtime_request_guest_stop(void);
+#endif
 #ifdef GOW3_UWP
 extern "C" void runtime_thread_keys_cleanup(void);
 extern "C" int runtime_thread_detach_host_current(void);
@@ -33,8 +37,10 @@ public:
     }
     void RequestStop() { if(thread.joinable()) thread.request_stop(); }
 #endif
-    void Run(std::function<void(std::stop_token)>&& func) {
+    bool Run(std::function<void(std::stop_token)>&& func) {
 #ifdef GOW3_EMBEDDED_HOST
+        if(thread.joinable()) return false;
+        try {
         completion=std::make_shared<Completion>();
         thread=std::jthread([func=std::move(func),done=completion](std::stop_token stop) {
             in_worker=true;
@@ -46,8 +52,23 @@ public:
         finished = std::make_shared<std::atomic<bool>>(false);
         thread = std::jthread([func = std::move(func), done = finished](std::stop_token stop) {
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+            if(!native || !runtime_thread_attach_host_checked("spartanport:hle")) {
+                done->startup.store(-1,std::memory_order_release);
+                in_worker=false;
+                done->finished.store(true,std::memory_order_release);
+                return;
+            }
+            done->startup.store(1,std::memory_order_release);
+            try { func(stop); }
+            catch (...) {
+                std::fprintf(stderr,"HLE thread: worker failed\\n");
+                runtime_request_guest_stop();
+            }
+#else
             runtime_thread_attach_host("spartanport:hle");
             func(stop);
+#endif
 #ifdef GOW3_UWP
             // AvPlayer and other HLE workers can invoke native guest allocators
             // and event callbacks. Release their guest TLS on the owning worker,
@@ -66,6 +87,15 @@ public:
             done->store(true,std::memory_order_release);
 #endif
         });
+#ifdef GOW3_EMBEDDED_HOST
+        } catch (...) { return false; }
+        while(!completion->startup.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if(completion->startup.load(std::memory_order_acquire)<0) {
+            Join(); return false;
+        }
+#endif
+        return true;
     }
     // A thread may stop its own Thread object (AvPlayer does); it detaches instead of joining.
     // spartanport: these are called from guest code, which a C++ exception cannot unwind: a failed
@@ -120,6 +150,7 @@ private:
 #ifdef GOW3_EMBEDDED_HOST
     struct Completion {
         std::atomic<bool> finished{false};
+        std::atomic<int> startup{0};
         std::atomic<HANDLE> native{nullptr};
         ~Completion() {
             if(HANDLE h=native.load(std::memory_order_acquire)) CloseHandle(h);
