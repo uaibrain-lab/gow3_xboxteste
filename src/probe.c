@@ -1459,7 +1459,7 @@ int gow3_probe_main(int argc,char **argv) {
     else result=1;
     bootstrap_recovery=NULL;
     main_exit_recovery=NULL;
-    runtime_thread_close_guest_admission();
+    runtime_request_guest_stop();
     if (!runtime_thread_detach_host_current()) return 22;
     return result;
 }

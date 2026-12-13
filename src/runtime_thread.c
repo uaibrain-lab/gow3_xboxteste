@@ -271,6 +271,11 @@ int runtime_thread_detach_host_current(void) {
     GuestThread *t=current;
     if (!t) return 1;
     if (!t->host_owned) return 0;
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested() &&
+        (!runtime_mutex_release_held_current() || !runtime_rwlock_release_held_current()))
+        return 0;
+#endif
     if (tls_slot!=TLS_OUT_OF_INDEXES && !TlsSetValue(tls_slot,NULL)) return 0;
     runtime_thread_release_module_tls_current();
     runtime_thread_clear_key_values_current();
@@ -558,6 +563,14 @@ static void *host_start(void *p) {
     runtime_thread_keys_cleanup();
 #endif
 #ifdef GOW3_UWP
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested() &&
+        (!runtime_mutex_release_held_current() || !runtime_rwlock_release_held_current())) {
+        // Keep finished false. Native exit alone is not a clean drain.
+        fputs("STOP: guest worker lock release failed\n",stderr);
+        return t->result;
+    }
+#endif
     runtime_thread_release_module_tls_current();
     /* TCB remains valid until every guest/HLE user has drained. */
     if (tls_slot!=TLS_OUT_OF_INDEXES) TlsSetValue(tls_slot,NULL);

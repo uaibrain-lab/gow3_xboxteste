@@ -195,6 +195,28 @@ static ABI int32_t rw_destroy(Rwlock **handle) {
     pthread_mutex_unlock(&registry_lock); return error(e);
 }
 #ifdef GOW3_EMBEDDED_HOST
+/* Release only holdings of the calling native thread, after its guest
+ * frames have left. Existing per-thread Holder records cover recursive reads
+ * without a second fixed-capacity tracking structure. */
+int runtime_rwlock_release_held_current(void) {
+    pthread_mutex_lock(&registry_lock);
+    for (Rwlock *r=registry;r;r=r->next) {
+        Holder *h=r->holders;
+        while (h && !pthread_equal(h->thread,pthread_self())) h=h->next;
+        if (!h) continue;
+        if (h->pending) { pthread_mutex_unlock(&registry_lock); return 0; }
+        while (h->writer || h->readers) {
+            if (pthread_rwlock_unlock(&r->native)) {
+                pthread_mutex_unlock(&registry_lock); return 0;
+            }
+            if (h->writer) h->writer=0; else --h->readers;
+            ++unlocks;
+        }
+        prune_locked(r,h);
+    }
+    pthread_mutex_unlock(&registry_lock);
+    return 1;
+}
 /* Reconcile the isolated rwlock teardown with the shared stop flag. */
 int runtime_rwlock_release_quiescent(void) {
     pthread_mutex_lock(&registry_lock);

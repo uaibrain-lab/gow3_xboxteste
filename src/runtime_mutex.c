@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <time.h>
 #include <stddef.h>
+#include <limits.h>
 typedef struct { int type; } GuestAttr;
 /* Linked libc marks its heap mutex at guest offset 0x20. Guest fields must not
  * overlap the host pthread object, whose size and layout vary by platform. */
@@ -27,6 +28,64 @@ static size_t created, locks, unlocks;
 #ifdef GOW3_EMBEDDED_HOST
 static pthread_mutex_t sync_registry_lock=PTHREAD_MUTEX_INITIALIZER;
 static GuestMutex *mutex_registry;
+/* One node per mutex held by this native thread. Reserve the record
+ * BEFORE locking; allocation failure cannot create an untracked lease.
+ * cond_wait retains this record while temporarily releasing native ownership. */
+typedef struct HeldMutex {
+    GuestMutex *mutex;
+    unsigned depth;
+    struct HeldMutex *next;
+} HeldMutex;
+static _Thread_local HeldMutex *held_mutexes;
+static HeldMutex **held_link(GuestMutex *m) {
+    HeldMutex **at=&held_mutexes;
+    while (*at && (*at)->mutex!=m) at=&(*at)->next;
+    return at;
+}
+static int held_prepare(GuestMutex *m) {
+    HeldMutex **at=held_link(m);
+    if (*at) return (*at)->depth==UINT_MAX ? EAGAIN : 0;
+    HeldMutex *h=calloc(1,sizeof(*h));
+    if (!h) return ENOMEM;
+    h->mutex=m; h->next=held_mutexes; held_mutexes=h;
+    return 0;
+}
+static void held_finish(GuestMutex *m,int acquired) {
+    HeldMutex **at=held_link(m);
+    HeldMutex *h=*at;
+    if (acquired) {
+        ++h->depth;
+        __atomic_add_fetch(&m->leases,1,__ATOMIC_RELAXED);
+        __atomic_store_n(&m->owner,runtime_thread_self(),__ATOMIC_RELEASE);
+    } else if (!h->depth) {
+        *at=h->next; free(h);
+    }
+}
+/* Caller owns the native mutex. Publish owner/depth before the final unlock
+ * so a new owner cannot have its metadata erased by this thread. Roll back
+ * on native failure. The lease remains visible until unlock succeeds. */
+static int held_unlock(GuestMutex *m) {
+    HeldMutex **at=held_link(m);
+    HeldMutex *h=*at;
+    if (!h || !h->depth) return EPERM;
+    if (h->depth==1) __atomic_store_n(&m->owner,NULL,__ATOMIC_RELEASE);
+    int e=pthread_mutex_unlock(&m->native);
+    if (e) {
+        __atomic_store_n(&m->owner,runtime_thread_self(),__ATOMIC_RELEASE);
+        return e;
+    }
+    __atomic_sub_fetch(&m->leases,1,__ATOMIC_RELEASE);
+    if (!--h->depth) { *at=h->next; free(h); }
+    return 0;
+}
+/* Only on the owning native thread after all its guest frames have returned.
+ * A failed unlock is never converted into a successful drain. */
+int runtime_mutex_release_held_current(void) {
+    while (held_mutexes) {
+        if (!held_mutexes->depth || held_unlock(held_mutexes->mutex)) return 0;
+    }
+    return 1;
+}
 static void register_mutex(GuestMutex *m) {
     pthread_mutex_lock(&sync_registry_lock);
     m->next=mutex_registry;
@@ -119,10 +178,12 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
 static int lock_noting(GuestMutex *m, const struct timespec *end, uintptr_t caller) {
 #ifdef GOW3_EMBEDDED_HOST
     if(runtime_guest_stop_requested()) return ECANCELED;
+    int prepare=held_prepare(m);
+    if (prepare) return prepare;
 #endif
     int e = pthread_mutex_trylock(&m->native);
     if (e == EBUSY) {
-        runtime_wait_begin("mutex", m->name, m, m->owner, caller);
+        runtime_wait_begin("mutex", m->name, m, __atomic_load_n(&m->owner,__ATOMIC_ACQUIRE), caller);
 #ifdef GOW3_EMBEDDED_HOST
         for (;;) {
             struct timespec slice;
@@ -136,12 +197,11 @@ static int lock_noting(GuestMutex *m, const struct timespec *end, uintptr_t call
 #endif
         runtime_wait_end();
     }
-    if (!e) {
 #ifdef GOW3_EMBEDDED_HOST
-        __atomic_add_fetch(&m->leases,1,__ATOMIC_RELAXED);
+    held_finish(m,!e);
+#else
+    if (!e) m->owner = runtime_thread_self();
 #endif
-        m->owner = runtime_thread_self();
-    }
     return e;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
@@ -174,33 +234,40 @@ static ABI int32_t mutex_trylock(GuestMutex **mutex) {
 #endif
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
-    e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) {
 #ifdef GOW3_EMBEDDED_HOST
-        __atomic_add_fetch(&(*mutex)->leases,1,__ATOMIC_RELAXED);
+    int prepare=held_prepare(*mutex);
+    if (prepare) return orbis_error(prepare);
+    int native=pthread_mutex_trylock(&(*mutex)->native);
+    held_finish(*mutex,!native);
+    e=orbis_error(native);
+    if (!e) ++locks;
+#else
+    e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
+    if (!e) { ++locks; (*mutex)->owner = runtime_thread_self(); }
 #endif
-        ++locks; (*mutex)->owner = runtime_thread_self();
-    }
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
+#ifdef GOW3_EMBEDDED_HOST
+    int32_t e=orbis_error(held_unlock(*mutex));
+    if (!e) ++unlocks;
+#else
     void *owner = (*mutex)->owner;
     (*mutex)->owner = NULL;
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
     if (e) (*mutex)->owner = owner;
-    if (!e) {
-#ifdef GOW3_EMBEDDED_HOST
-        __atomic_sub_fetch(&(*mutex)->leases,1,__ATOMIC_RELAXED);
+    if (!e) ++unlocks;
 #endif
-        ++unlocks;
-    }
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return 0;
+#ifdef GOW3_EMBEDDED_HOST
+    if (__atomic_load_n(&(*mutex)->leases,__ATOMIC_ACQUIRE)) return orbis_error(EBUSY);
+#endif
     int e = pthread_mutex_destroy(&(*mutex)->native);
     if (!e) {
 #ifdef GOW3_EMBEDDED_HOST
@@ -269,10 +336,16 @@ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
 }
 /* The mutex is free while the thread waits; the report names the condition and that mutex. */
 static int cond_wait_noting(GuestCond *c, GuestMutex *m, const struct timespec *end, uintptr_t caller) {
+#ifdef GOW3_EMBEDDED_HOST
+    // pthread_cond_wait requires exactly one acquisition; a recursive
+    // depth > 1 cannot be reliably released/reacquired by the host.
+    HeldMutex *h=*held_link(m);
+    if (!h || h->depth!=1) return EPERM;
+#endif
     char object[80];
     snprintf(object, sizeof(object), "%s%s%s", c->name, m->name[0] ? " with mutex " : "", m->name);
     runtime_wait_begin(end ? "condition (timed)" : "condition", object, c, NULL, caller);
-    m->owner = NULL;
+    __atomic_store_n(&m->owner,NULL,__ATOMIC_RELEASE);
 #ifdef GOW3_EMBEDDED_HOST
     /* Keep the mutex lease through cond_wait, which reacquires the native
      * mutex before returning, even when the stop request cancels the wait. */
@@ -291,7 +364,7 @@ static int cond_wait_noting(GuestCond *c, GuestMutex *m, const struct timespec *
 #ifdef GOW3_EMBEDDED_HOST
     __atomic_sub_fetch(&c->waiters,1,__ATOMIC_RELAXED);
 #endif
-    m->owner = runtime_thread_self();
+    __atomic_store_n(&m->owner,runtime_thread_self(),__ATOMIC_RELEASE);
     runtime_wait_end();
     return e;
 }
