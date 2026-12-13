@@ -60,6 +60,10 @@ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 /* One operation at a time per guest descriptor, not a global I/O lock.
  * Close cannot recycle the CRT handle while an operation is in flight. */
 static SRWLOCK fd_operation[MAX_FILES];
+/* Mount lifetime covers path translation through actual I/O publication.
+ * Lock order: save service -> mount lifetime -> file table -> mutation gate.
+ * No file descriptor operation takes the mount lifetime lock. */
+static SRWLOCK mount_lifetime=SRWLOCK_INIT;
 #endif
 #ifdef GOW3_UWP
 /* A failed durable close cannot be retroactively reported as clean shutdown. */
@@ -164,6 +168,38 @@ int runtime_file_mark_save_dirty(const char *guest) {
 int runtime_file_mount(const char *guest,const char *host) {
     return runtime_file_mount_access(guest,host,0);
 }
+#ifdef GOW3_EMBEDDED_HOST
+/* A successful guest unmount is the save transaction commit boundary.
+ * Exclude concurrent path I/O and require every descriptor to have closed
+ * durably before releasing the mount's dirty lease. */
+int runtime_file_unmount_save(const char *guest) {
+    int result=ENOENT;
+    AcquireSRWLockExclusive(&mount_lifetime);
+    pthread_mutex_lock(&lock);
+    for(size_t i=0;i<mount_count;++i) {
+        Mount *m=&mounts[i];
+        if(!m->save_transaction || strcmp(m->guest,guest)) continue;
+        result=0;
+        const size_t n=strlen(m->guest);
+        for(int fd=3;fd<MAX_FILES;++fd) {
+            const File *f=&files[fd];
+            if(f->used && !strncmp(f->path,m->guest,n) &&
+               (!f->path[n] || f->path[n]=='/')) { result=EBUSY; break; }
+        }
+#ifdef GOW3_UWP
+        if(!result && durable_close_failed) result=EIO;
+#endif
+        if(!result) {
+            if(m->dirty_lease) runtime_stop_end_mutation();
+            *m=mounts[--mount_count];
+        }
+        break;
+    }
+    pthread_mutex_unlock(&lock);
+    ReleaseSRWLockExclusive(&mount_lifetime);
+    return result;
+}
+#endif
 void runtime_file_unmount(const char *guest) {
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
@@ -399,7 +435,13 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     const int mutation=(flags & (3|0x8|0x200|0x400|0x800))!=0;
     if(mutation && !runtime_stop_begin_mutation()) return -ECANCELED;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    AcquireSRWLockShared(&mount_lifetime);
+#endif
     int64_t r=do_open_impl(guest,flags,mode);
+#ifdef GOW3_EMBEDDED_HOST
+    ReleaseSRWLockShared(&mount_lifetime);
+#endif
 #ifdef GOW3_EMBEDDED_HOST
     if(mutation && r<0) runtime_stop_end_mutation();
 #endif
@@ -768,7 +810,13 @@ static int64_t path_op(const char *guest,int op,int mode) {
 #ifdef GOW3_EMBEDDED_HOST
     if(!runtime_stop_begin_mutation()) return -ECANCELED;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    AcquireSRWLockShared(&mount_lifetime);
+#endif
     int64_t r=path_op_impl(guest,op,mode);
+#ifdef GOW3_EMBEDDED_HOST
+    ReleaseSRWLockShared(&mount_lifetime);
+#endif
 #ifdef GOW3_EMBEDDED_HOST
     runtime_stop_end_mutation();
 #endif
@@ -791,7 +839,13 @@ static int64_t do_rename(const char *from,const char *to) {
 #ifdef GOW3_EMBEDDED_HOST
     if(!runtime_stop_begin_mutation()) return -ECANCELED;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    AcquireSRWLockShared(&mount_lifetime);
+#endif
     int64_t r=do_rename_impl(from,to);
+#ifdef GOW3_EMBEDDED_HOST
+    ReleaseSRWLockShared(&mount_lifetime);
+#endif
 #ifdef GOW3_EMBEDDED_HOST
     runtime_stop_end_mutation();
 #endif
@@ -836,7 +890,13 @@ static int64_t do_truncate(const char *guest,int64_t length) {
 #ifdef GOW3_EMBEDDED_HOST
     if(!runtime_stop_begin_mutation()) return -ECANCELED;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    AcquireSRWLockShared(&mount_lifetime);
+#endif
     int64_t r=do_truncate_impl(guest,length);
+#ifdef GOW3_EMBEDDED_HOST
+    ReleaseSRWLockShared(&mount_lifetime);
+#endif
 #ifdef GOW3_EMBEDDED_HOST
     runtime_stop_end_mutation();
 #endif

@@ -170,6 +170,7 @@ int runtime_file_mount_access(const char *guest,const char *host,int read_only);
 #ifdef GOW3_EMBEDDED_HOST
 int runtime_file_mount_save(const char *guest,const char *host,int read_only,int created);
 int runtime_file_mark_save_dirty(const char *guest);
+int runtime_file_unmount_save(const char *guest);
 #endif
 void runtime_file_unmount(const char *guest);
 int runtime_file_translate(const char *guest, char *out, size_t size);

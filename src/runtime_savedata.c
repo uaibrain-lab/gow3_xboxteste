@@ -153,8 +153,17 @@ int runtime_savedata_icon(int32_t user, const char *dir, char *out, size_t size)
 }
 static ABI int32_t save_initialize(const void *param) { (void)param; initialized=1; return 0; }
 static ABI int32_t save_terminate(void) {
-    if (!initialized) return ERR_NOT_INITIALIZED;
-    initialized=0; return 0;
+    pthread_mutex_lock(&lock);
+    if (!initialized) { pthread_mutex_unlock(&lock); return ERR_NOT_INITIALIZED; }
+#ifdef GOW3_EMBEDDED_HOST
+    /* Terminate is not a substitute for an explicit durable unmount. */
+    for(int i=0;i<SLOTS;++i) if(slots[i].used) {
+        pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED;
+    }
+#endif
+    initialized=0;
+    pthread_mutex_unlock(&lock);
+    return 0;
 }
 static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
     if (!initialized) return ERR_NOT_INITIALIZED;
@@ -246,12 +255,20 @@ static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
+    int32_t result=ERR_NOT_FOUND;
     if (slot>=0) {
+#ifdef GOW3_EMBEDDED_HOST
+        int error=runtime_file_unmount_save(point->data);
+        if(error) result=error==EBUSY ? ERR_BAD_MOUNTED : ERR_INTERNAL;
+        else { slots[slot].used=0; result=0; }
+#else
         runtime_file_unmount(point->data);
         slots[slot].used=0;
+        result=0;
+#endif
     }
     pthread_mutex_unlock(&lock);
-    return slot>=0 ? 0 : ERR_NOT_FOUND;
+    return result;
 }
 static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const void *buffer, uint64_t size) {
     if (!initialized) return ERR_NOT_INITIALIZED;
