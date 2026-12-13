@@ -164,11 +164,11 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     root(user,title,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
+    pthread_mutex_lock(&lock);
     struct stat st;
     int exists=!stat(host,&st) && S_ISDIR(st.st_mode);
-    if ((mode & MODE_CREATE) && exists) return ERR_EXISTS;
-    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) return ERR_NOT_FOUND;
-    pthread_mutex_lock(&lock);
+    if ((mode & MODE_CREATE) && exists) { pthread_mutex_unlock(&lock); return ERR_EXISTS; }
+    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
     int slot=-1;
     for (int i=0;i<SLOTS;++i) {
         if (slots[i].used && !strcmp(slots[i].host,host)) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
@@ -283,7 +283,7 @@ bad:
 }
 static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!icon || !icon->buffer) return ERR_PARAMETER;
+    if (!icon || !icon->buffer || icon->data_size>icon->buffer_size || icon->data_size>SIZE_MAX) return ERR_PARAMETER;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
     int32_t r=ERR_NOT_MOUNTED;
@@ -309,9 +309,15 @@ static int32_t save_delete_impl(const Delete *d) {
     snprintf(host,sizeof(host),"%s/%s",base,d->dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,d->dir->data);
     struct stat st;
-    if (stat(host,&st)) return ERR_NOT_FOUND;
+    pthread_mutex_lock(&lock);
+    for(int i=0;i<SLOTS;++i) if(slots[i].used && !strcmp(slots[i].host,host)) {
+        pthread_mutex_unlock(&lock);
+        return ERR_BAD_MOUNTED;
+    }
+    if (stat(host,&st)) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
     remove_tree(host);
     remove_tree(meta);
+    pthread_mutex_unlock(&lock);
     printf("Runtime: save data '%s' deleted\n",d->dir->data);
     return 0;
 }
