@@ -598,8 +598,12 @@ static void *host_start(void *p) {
         set_host_name(t->name);
         set_host_priority(t->name,t->attr.prio);
         if (!runtime_guest_stop_requested()) {
-            t->exit_boundary_armed=1;
-            if (!exit_setjmp(t)) t->result=t->entry(t->argument);
+            if (!exit_setjmp(t)) {
+                t->exit_boundary_armed=1;
+                /* A stop between startup admission and setjmp need not
+                 * execute even a single additional guest instruction. */
+                if (!runtime_guest_stop_requested()) t->result=t->entry(t->argument);
+            }
             t->exit_boundary_armed=0;
             /* On process stop, the guest's destructors may call already
              * canceled imports or re-enter exit. Drop keys in ordered teardown. */

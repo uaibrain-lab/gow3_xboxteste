@@ -177,11 +177,19 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     for (uint64_t m=0;m<module_count;++m)
         if (caller>=modules[m].base && caller-modules[m].base<modules[m].size)
             printf("Caller in linked module %" PRIu64 " (%s): +0x%" PRIxPTR "\n",m,m==0 ? "libc.prx" : "system module",caller-modules[m].base);
-    runtime_report();
     puts(entered_game ? "Original guest entry instructions executed; game initialization is incomplete." :
                         "Native libc initialization is incomplete; game entry has not run.");
+#ifdef GOW3_EMBEDDED_HOST
+    /* This trap is entered directly from guest code. Do not run a global
+     * report while other guest/HLE threads may hold its locks, and never
+     * exit the host application for an unsupported PS4 import. Preserve
+     * failure status through the existing nearest native entry boundary. */
+    runtime_guest_process_exit(20);
+#else
+    runtime_report();
     fflush(NULL);
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
+#endif
 }
 #ifndef _WIN32
 /* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */
@@ -864,13 +872,19 @@ static void install_stat_multipliers(Segment *segments, uint64_t count, uint64_t
 }
 /* The pause menu's "Exit to Desktop" row (src/menu_hook.h). Ends the process as the restart
  * does: GPU, audio and guest threads are still running, so no destructors. */
-static void menu_quit(void) {
+static ABI void menu_quit(void) {
+#ifdef GOW3_EMBEDDED_HOST
+    /* The legacy script hook is not installed in embedded mode (see below).
+     * Keep its defensive fallback on the guest boundary, not process exit. */
+    runtime_guest_process_exit(20);
+#else
     puts("Pause menu: Exit to Desktop");
     fflush(NULL);
 #ifdef _WIN32
     TerminateProcess(GetCurrentProcess(),0);
 #endif
     _exit(0);
+#endif
 }
 /* The row comes with the hook: its copy of R_UI.WAD (scripts/pause_menu.py) is mounted over the
  * game's, and over the glyphs' copy it was made from, only once the hook is in. */
@@ -1336,7 +1350,14 @@ int main(int argc, char **argv) {
     if (gpu_enabled) install_stat_multipliers(segments, ns, size);
     if (gpu_enabled) install_auto_qte_hooks(segments, ns, size, install_qte_hooks(segments, ns, size));
 #ifndef GOW3_EMBEDDED_HOST
+#ifdef GOW3_EMBEDDED_HOST
+    /* The standalone Exit to Desktop script is non-returning and does not
+     * use the save-aware host confirmation. Do not mount its altered WAD
+     * or install the hook; the Arara overlay owns normal exit requests. */
+    if (pause_menu) puts("Embedded: standalone exit-menu patch ignored");
+#else
     if (gpu_enabled && pause_menu && app0) install_menu_exit(segments, ns, size, pause_menu);
+#endif
 #endif
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
@@ -1374,6 +1395,14 @@ int main(int argc, char **argv) {
     publish_engine_fps();
 #ifdef GOW3_EMBEDDED_HOST
     if (runtime_guest_stop_requested()) return 20;
+#endif
+#ifdef GOW3_EMBEDDED_HOST
+    /* Even a non-native-libc boot uses the native guest entry, HLE locks
+     * and callbacks. Install a checked thread record before any entry. */
+    if (!native_libc) {
+        runtime_set_main_tls(NULL,0,0,16);
+        if (!runtime_thread_attach_main_checked()) return 21;
+    }
 #endif
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
@@ -1458,7 +1487,7 @@ int main(int argc, char **argv) {
      * threads can still be alive. Never grant permission to restore the UI. */
     main_exit_recovery=NULL;
     runtime_thread_close_guest_admission();
-    if (native_libc && !runtime_guest_stop_requested()) runtime_thread_keys_cleanup();
+    if (!runtime_guest_stop_requested()) runtime_thread_keys_cleanup();
     return 20;
 #else
     fail("entry unexpectedly returned");
