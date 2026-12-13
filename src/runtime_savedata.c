@@ -6,6 +6,7 @@
  * Metadata lives beside the directory so the guest's own files are untouched. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_stop.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,7 +66,7 @@ _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name sear
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
 static char title_id[16]="UNKNOWN";
-static struct { int used; char host[700], meta[700]; } slots[SLOTS];
+static struct { int used, stop_mutation; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
@@ -155,7 +156,7 @@ static ABI int32_t save_terminate(void) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     initialized=0; return 0;
 }
-static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
+static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (user<0) return ERR_INVALID_USER;
     if (!dir || !result || !valid_name(dir->data,sizeof(dir->data))) return ERR_PARAMETER;
@@ -180,6 +181,9 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
         if (!write_param(meta,&empty)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     }
     slots[slot].used=1;
+#ifdef GOW3_EMBEDDED_HOST
+    slots[slot].stop_mutation=1;
+#endif
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
     memset(result,0,sizeof(*result));
@@ -199,6 +203,18 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
            exists ? "existing" : "created",(mode & MODE_RDONLY) ? ", read-only" : "");
     return 0;
 }
+static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
+#ifdef GOW3_EMBEDDED_HOST
+    /* All mounts are conservatively transactions, including metadata
+     * writes through nominal read-only mounts. */
+    if(!runtime_stop_begin_mutation()) return ERR_INTERNAL;
+#endif
+    int32_t r=mount_impl(user,title,dir,mode,result);
+#ifdef GOW3_EMBEDDED_HOST
+    if(r) runtime_stop_end_mutation();
+#endif
+    return r;
+}
 static ABI int32_t save_mount(const Mount1 *m, MountResult *result) {
     if (!m) return ERR_PARAMETER;
     return mount(m->user,m->title ? m->title->data : NULL,m->dir,m->mode,result);
@@ -216,7 +232,14 @@ static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    if (slot>=0) { runtime_file_unmount(point->data); slots[slot].used=0; }
+    if (slot>=0) {
+        runtime_file_unmount(point->data);
+#ifdef GOW3_EMBEDDED_HOST
+        if(slots[slot].stop_mutation) runtime_stop_end_mutation();
+        slots[slot].stop_mutation=0;
+#endif
+        slots[slot].used=0;
+    }
     pthread_mutex_unlock(&lock);
     return slot>=0 ? 0 : ERR_NOT_FOUND;
 }
@@ -256,7 +279,7 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     pthread_mutex_unlock(&lock);
     return r;
 }
-static ABI int32_t save_delete(const Delete *d) {
+static int32_t save_delete_impl(const Delete *d) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!d || !d->dir || !valid_name(d->dir->data,sizeof(d->dir->data))) return ERR_PARAMETER;
     char base[600], host[640], meta[680];
@@ -269,6 +292,16 @@ static ABI int32_t save_delete(const Delete *d) {
     remove_tree(meta);
     printf("Runtime: save data '%s' deleted\n",d->dir->data);
     return 0;
+}
+static ABI int32_t save_delete(const Delete *d) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!runtime_stop_begin_mutation()) return ERR_INTERNAL;
+#endif
+    int32_t r=save_delete_impl(d);
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_stop_end_mutation();
+#endif
+    return r;
 }
 /* SQL-LIKE pattern: % any run, _ one character. */
 static int like(const char *s, const char *p) {
@@ -317,7 +350,7 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
     return 0;
 }
 /* SaveDataMemory: one fixed-size blob per user/title. */
-static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param) {
+static int32_t memory_setup_impl(int32_t user, uint64_t size, const Param *param) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!size) return ERR_PARAMETER;
     char base[600], dir[640];
@@ -348,7 +381,17 @@ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param)
     if (!r) printf("Runtime: save data memory ready (%llu bytes)\n",(unsigned long long)size);
     return r;
 }
-static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write) {
+static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!runtime_stop_begin_mutation()) return ERR_INTERNAL;
+#endif
+    int32_t r=memory_setup_impl(user,size,param);
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_stop_end_mutation();
+#endif
+    return r;
+}
+static int32_t memory_io_impl(void *buffer, uint64_t size, int64_t offset, int write) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!buffer || offset<0) return ERR_PARAMETER;
     pthread_mutex_lock(&lock);
@@ -362,6 +405,16 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
     else if (f && fclose(f)) r=ERR_INTERNAL;
     if (!r && write) ++memory_writes;
     pthread_mutex_unlock(&lock);
+    return r;
+}
+static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(write && !runtime_stop_begin_mutation()) return ERR_INTERNAL;
+#endif
+    int32_t r=memory_io_impl(buffer,size,offset,write);
+#ifdef GOW3_EMBEDDED_HOST
+    if(write) runtime_stop_end_mutation();
+#endif
     return r;
 }
 static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,0); }
@@ -380,6 +433,9 @@ int runtime_savedata_shutdown_quiescent(void) {
         char point[32];
         snprintf(point,sizeof(point),"/savedata%d",i);
         runtime_file_unmount(point);
+#ifdef GOW3_EMBEDDED_HOST
+        if(slots[i].stop_mutation) runtime_stop_end_mutation();
+#endif
     }
     memset(slots,0,sizeof(slots));
     memset(memory_path,0,sizeof(memory_path));

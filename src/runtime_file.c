@@ -5,6 +5,7 @@
  * Paths containing ".." components are rejected rather than normalized. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_stop.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,7 +49,7 @@ typedef struct {
 _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
-typedef struct { int used, host, writable; Listing *dir; size_t position; char path[512]; } File;
+typedef struct { int used, host, writable, stop_mutation; Listing *dir; size_t position; char path[512]; } File;
 typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
@@ -250,7 +251,7 @@ static int game_path(const char *p) {
            (!strncmp(p,"/hostapp",8) && (!p[8] || p[8]=='/'));
 }
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
-static int64_t do_open(const char *guest,int flags,int mode) {
+static int64_t do_open_impl(const char *guest,int flags,int mode) {
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));
@@ -293,6 +294,9 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
     if (fd<0) { pthread_mutex_unlock(&lock); if (host>=0) close(host); free_listing(dir); return -EMFILE; }
     files[fd]=(File){.used=1,.host=host,.dir=dir,.writable=(flags&3)!=0};
+#ifdef GOW3_EMBEDDED_HOST
+    files[fd].stop_mutation=(flags & (3|0x8|0x200|0x400|0x800))!=0;
+#endif
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -310,6 +314,17 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     }
     return fd;
 }
+static int64_t do_open(const char *guest,int flags,int mode) {
+#ifdef GOW3_EMBEDDED_HOST
+    const int mutation=(flags & (3|0x8|0x200|0x400|0x800))!=0;
+    if(mutation && !runtime_stop_begin_mutation()) return -ECANCELED;
+#endif
+    int64_t r=do_open_impl(guest,flags,mode);
+#ifdef GOW3_EMBEDDED_HOST
+    if(mutation && r<0) runtime_stop_end_mutation();
+#endif
+    return r;
+}
 static int64_t do_close(int fd) {
     if (fd>=0 && fd<3) return 0;
     pthread_mutex_lock(&lock);
@@ -326,6 +341,9 @@ static int64_t do_close(int fd) {
 #endif
     }
     free_listing(f->dir);
+#ifdef GOW3_EMBEDDED_HOST
+    if(f->stop_mutation) runtime_stop_end_mutation();
+#endif
     *f=(File){0};
     pthread_mutex_unlock(&lock);
     return error ? -error : 0;
@@ -343,6 +361,9 @@ int runtime_file_shutdown_quiescent(void) {
             if (close(f->host)) durable_close_failed=1;
         }
         free_listing(f->dir);
+#ifdef GOW3_EMBEDDED_HOST
+        if(f->stop_mutation) runtime_stop_end_mutation();
+#endif
         *f=(File){0};
     }
     int ok=!durable_close_failed;
@@ -629,7 +650,7 @@ static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
     pthread_mutex_unlock(&lock);
     return result;
 }
-static int64_t path_op(const char *guest,int op,int mode) {
+static int64_t path_op_impl(const char *guest,int op,int mode) {
     if (game_path(guest)) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));
@@ -637,7 +658,17 @@ static int64_t path_op(const char *guest,int op,int mode) {
     int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
     return r ? -errno : 0;
 }
-static int64_t do_rename(const char *from,const char *to) {
+static int64_t path_op(const char *guest,int op,int mode) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!runtime_stop_begin_mutation()) return -ECANCELED;
+#endif
+    int64_t r=path_op_impl(guest,op,mode);
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_stop_end_mutation();
+#endif
+    return r;
+}
+static int64_t do_rename_impl(const char *from,const char *to) {
     if (game_path(from) || game_path(to)) return -EROFS;
     char a[1024],b[1024];
     int e=translate(from,a,sizeof(a));
@@ -650,6 +681,16 @@ static int64_t do_rename(const char *from,const char *to) {
     return rename(a,b) ? -errno : 0;
 #endif
 }
+static int64_t do_rename(const char *from,const char *to) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!runtime_stop_begin_mutation()) return -ECANCELED;
+#endif
+    int64_t r=do_rename_impl(from,to);
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_stop_end_mutation();
+#endif
+    return r;
+}
 static int64_t do_ftruncate(int fd,int64_t length) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
@@ -659,7 +700,7 @@ static int64_t do_ftruncate(int fd,int64_t length) {
     return ftruncate(h,length) ? -errno : 0;
 #endif
 }
-static int64_t do_truncate(const char *guest,int64_t length) {
+static int64_t do_truncate_impl(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));
@@ -673,6 +714,16 @@ static int64_t do_truncate(const char *guest,int64_t length) {
 #else
     return truncate(path,length) ? -errno : 0;
 #endif
+}
+static int64_t do_truncate(const char *guest,int64_t length) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!runtime_stop_begin_mutation()) return -ECANCELED;
+#endif
+    int64_t r=do_truncate_impl(guest,length);
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_stop_end_mutation();
+#endif
+    return r;
 }
 static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
 static int64_t do_access(const char *guest,int mode) {

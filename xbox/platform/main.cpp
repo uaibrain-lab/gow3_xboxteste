@@ -903,6 +903,7 @@ extern "C" int gow3_uwp_release_session_quiescent(unsigned* pending_stage) {
             bool ok=false;
             switch(embedded_release_stage) {
             case GOW3_RELEASE_GUEST_DRAIN:
+                if (!runtime_thread_all_drained()) runtime_stop_request_terminal();
                 ok=runtime_request_guest_stop() &&
                    runtime_thread_all_drained() && gow3_avplayer_shutdown_orphans_quiescent() &&
                    gow3_avplayer_quiescent();
