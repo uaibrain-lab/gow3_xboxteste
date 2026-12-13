@@ -26,6 +26,44 @@ void runtime_stop_end_mutation(void) {
     else mutation_accounting_failed=1;
     ReleaseSRWLockExclusive(&mutation_lock);
 }
+/* Shared by terminal NX and contained synchronous guest exceptions.
+ * Caller must establish instruction provenance before using this helper. */
+int runtime_stop_prepare_boundary_redirect(void *exception_info) {
+    EXCEPTION_POINTERS *info=exception_info;
+    if(!info || !info->ContextRecord || !info->ExceptionRecord ||
+       (info->ExceptionRecord->ExceptionFlags&EXCEPTION_NONCONTINUABLE) ||
+       runtime_fault_recover) return 0;
+#ifndef GOW3_NX_STANDALONE_TEST
+    if(!runtime_thread_self() || !runtime_memory_fault_boundary_safe()) return 0;
+#endif
+    unsigned long long *target=runtime_guest_callback_target();
+    if(!target) target=gow3_probe_main_boundary();
+    if(!target) target=runtime_thread_entry_boundary();
+    if(!target) return 0;
+    CONTEXT *ctx=info->ContextRecord;
+    const NT_TIB *tib=(const NT_TIB*)NtCurrentTeb();
+    const uintptr_t lo=(uintptr_t)tib->StackLimit,hi=(uintptr_t)tib->StackBase;
+    const uintptr_t rsp=(uintptr_t)ctx->Rsp,buf=(uintptr_t)target;
+    /* Validate the buffer itself BEFORE reading saved registers. Reject a
+     * foreign stack, an exhausted stack or a non-stack recovery object. */
+    if(lo>=hi || hi-lo<256 || rsp<lo || rsp>=hi ||
+       buf<rsp || buf>hi-256 || (buf&7)) return 0;
+    const uintptr_t saved=(uintptr_t)target[8],ret=(uintptr_t)target[9];
+    if(saved<rsp || saved>=hi || (saved&15)) return 0;
+    MEMORY_BASIC_INFORMATION page;
+    if(!VirtualQuery((void*)ret,&page,sizeof(page)) ||
+       page.State!=MEM_COMMIT || page.Type!=MEM_IMAGE ||
+       (page.Protect&(PAGE_GUARD|PAGE_NOACCESS))) return 0;
+    DWORD access=page.Protect&0xff;
+    if(access!=PAGE_EXECUTE && access!=PAGE_EXECUTE_READ &&
+       access!=PAGE_EXECUTE_READWRITE && access!=PAGE_EXECUTE_WRITECOPY) return 0;
+    ctx->Rcx=(DWORD64)buf;
+    ctx->Rdx=1;
+    ctx->Rip=(DWORD64)(uintptr_t)spartanport_longjmp;
+    /* DF, TF and RF from guest execution must not leak into host cleanup. */
+    ctx->EFlags&=~(DWORD)(0x400|0x100|0x10000);
+    return 1;
+}
 #ifdef GOW3_EXPERIMENTAL_NX_STOP
 /* Experimental until the write admission, callback coverage and UWP
  * execution-fault contract have been validated together. */
@@ -203,18 +241,7 @@ int runtime_stop_handle_execute_fault(void *exception_info) {
         if(access!=PAGE_READONLY && access!=PAGE_READWRITE && access!=PAGE_WRITECOPY &&
            !(dynamic_fetch && access==PAGE_NOACCESS)) return -1;
     }
-    if(runtime_fault_recover) return -1;
-    unsigned long long *target=runtime_guest_callback_target();
-    if(!target) target=gow3_probe_main_boundary();
-    if(!target) target=runtime_thread_entry_boundary();
-    if(!target) return -1;
-    CONTEXT *ctx=info->ContextRecord;
-    /* The assembly routine restores the saved RSP; do not fabricate a
-     * return address or write into the guest stack in the VEH. */
-    ctx->Rcx=(DWORD64)(uintptr_t)target;
-    ctx->Rdx=1;
-    ctx->Rip=(DWORD64)(uintptr_t)spartanport_longjmp;
-    return 1;
+    return runtime_stop_prepare_boundary_redirect(info) ? 1 : -1;
 }
 #else
 int runtime_stop_register_exec(void *base,size_t size) { (void)base; (void)size; return 1; }

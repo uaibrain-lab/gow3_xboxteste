@@ -74,26 +74,13 @@ static int native_fault_pc(uintptr_t pc) {
         if(pc>=native_fault_ranges[i].start && pc<native_fault_ranges[i].end) return 1;
     return 0;
 }
-/* Only a checked, synchronous required-page failure in actual guest
- * instructions can take this route. No locks, allocator, I/O or logging
- * inside the VEH; the normal coordinator owns the rest of terminal stop. */
-static int native_required_page_failed(EXCEPTION_POINTERS *info) {
-    CONTEXT *ctx=info->ContextRecord;
-    if(!native_fault_pc((uintptr_t)ctx->Rip) ||
-       !runtime_thread_self() || runtime_fault_recover ||
-       !runtime_memory_fault_boundary_safe()) return 0;
-    unsigned long long *target=runtime_guest_callback_target();
-    if(!target) target=gow3_probe_main_boundary();
-    if(!target) target=runtime_thread_entry_boundary();
-    if(!target) return 0;
-    const NT_TIB *tib=(const NT_TIB*)NtCurrentTeb();
-    const uintptr_t lo=(uintptr_t)tib->StackLimit,hi=(uintptr_t)tib->StackBase;
-    const uintptr_t rsp=(uintptr_t)ctx->Rsp,saved=(uintptr_t)target[8];
-    if(rsp<lo || rsp>=hi || saved<rsp || saved>=hi || (saved&15)) return 0;
-    runtime_guest_fault_publish(-23);
-    ctx->Rcx=(DWORD64)(uintptr_t)target;
-    ctx->Rdx=1;
-    ctx->Rip=(DWORD64)(uintptr_t)spartanport_longjmp;
+/* Contain only known synchronous failures in exact original image
+ * instructions. Arbitrary access violations, stack overflow and corruption
+ * are not proof that host resources or the recovery stack remain valid. */
+static int native_fault_redirect(EXCEPTION_POINTERS *info,int status) {
+    if(!native_fault_pc((uintptr_t)info->ContextRecord->Rip) ||
+       !runtime_stop_prepare_boundary_redirect(info)) return 0;
+    runtime_guest_fault_publish(status);
     return 1;
 }
 unsigned long long *gow3_probe_main_boundary(void) {
@@ -422,7 +409,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
          * has returned and released its own pager/table locks. */
         if (pager_fault<0) {
 #ifdef GOW3_EMBEDDED_HOST
-            if(native_required_page_failed(info)) return EXCEPTION_CONTINUE_EXECUTION;
+            if(native_fault_redirect(info,-23)) return EXCEPTION_CONTINUE_EXECUTION;
 #endif
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -447,7 +434,14 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
-#ifndef GOW3_EMBEDDED_HOST
+#ifdef GOW3_EMBEDDED_HOST
+    /* Known ISA traps have already been emulated above. These remaining
+     * synchronous CPU exceptions do not require retrying a memory write. */
+    if(code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
+       code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_INT_OVERFLOW) {
+        if(native_fault_redirect(info,-24)) return EXCEPTION_CONTINUE_EXECUTION;
+    }
+#else
     if (code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
         code==EXCEPTION_STACK_OVERFLOW || code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_DATATYPE_MISALIGNMENT) {
         /* Faults in guest code, the loader or the runtime end the process with a report; drivers
