@@ -442,6 +442,9 @@ static void drop_range(uintptr_t start, uintptr_t end) {
 /* Places a host mapping; with MAP_FIXED it replaces what the guest had there. */
 static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t alignment,
                      int kind, int type, uint64_t phys) {
+    #ifdef GOW3_EMBEDDED_HOST
+    if(runtime_stop_exec_revoked() || runtime_guest_stop_requested()) return INVALID;
+    #endif
     uintptr_t address=(uintptr_t)*inout;
     if (flags & MAP_FIXED_FLAG) {
         if (!address || address%PAGE) return INVALID;
@@ -515,9 +518,6 @@ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags,
     return result;
 }
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
-#ifdef GOW3_EMBEDDED_HOST
-    if((prot&4) && !runtime_stop_note_dynamic_exec()) return INVALID;
-#endif
     write_lock();
     int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
     write_unlock();
@@ -549,6 +549,9 @@ static ABI int32_t direct_unmap(void *address, uint64_t size) {
     if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
     write_lock();
     size_t before=pending_count;
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_stop_exec_revoked()) { write_unlock(); return INVALID; }
+#endif
     int32_t result=unmap_locked((uintptr_t)address,size);
     pending_count=before; /* already notified above */
     write_unlock();
@@ -558,6 +561,9 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     if (start % PAGE || size % PAGE) return INVALID;
     if (!size) return 0;
     write_lock();
+    #ifdef GOW3_EMBEDDED_HOST
+    if(runtime_stop_exec_revoked()) { write_unlock(); return INVALID; }
+    #endif
     if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
     /* Mappings of released physical pages disappear with them. */
     for (size_t i=0; i<vma_count;) {
@@ -597,9 +603,6 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     return result;
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
-#ifdef GOW3_EMBEDDED_HOST
-    if((prot&4) && !runtime_stop_note_dynamic_exec()) return INVALID;
-#endif
     write_lock();
     int32_t result=map_flexible_locked(inout,size,prot,flags);
     write_unlock();
@@ -636,6 +639,9 @@ static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_
     return result;
 }
 static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_stop_exec_revoked() || runtime_guest_stop_requested()) return INVALID;
+#endif
     uintptr_t end=start+align_up(size,PAGE);
     start&=~(uintptr_t)(PAGE-1);
     if ((prot & ~0x37) || !covered(start,end,0)) return INVALID;
@@ -648,9 +654,6 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     return 0;
 }
 static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot) {
-#ifdef GOW3_EMBEDDED_HOST
-    if((prot&4) && !runtime_stop_note_dynamic_exec()) return INVALID;
-#endif
     write_lock();
     int32_t result=protect_locked((uintptr_t)address,size,prot,-1);
     write_unlock();
@@ -703,22 +706,11 @@ static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, vo
 }
 static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
-#ifdef GOW3_EMBEDDED_HOST
-    /* Batch calls bypass the public map/protect wrappers. Flag executable
-     * mappings before taking the VM lock (same lock order as other APIs).
-     * Conservatively reject the batch when terminal stop has begun. */
-    for (int i=0;i<count;++i) {
-        const BatchEntry *e=&entries[i];
-        if ((e->operation==0 || e->operation==2 ||
-             e->operation==3 || e->operation==4) &&
-            ((uint8_t)e->prot&4) && !runtime_stop_note_dynamic_exec()) {
-            if(processed) *processed=0;
-            return INVALID;
-        }
-    }
-#endif
     int32_t result=0; int done=0;
     write_lock();
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_stop_exec_revoked()) { write_unlock(); if(processed) *processed=0; return INVALID; }
+#endif
     for (; done<count; ++done) {
         BatchEntry *e=&entries[done];
         switch (e->operation) {
@@ -794,6 +786,10 @@ int runtime_memory_reset_low_cursor_quiescent(void) {
 }
 #endif
 void *runtime_low_map(size_t size, int prot) {
+#ifdef GOW3_EMBEDDED_HOST
+    /* Low executable allocations outside loader-protect are not VMA-backed. */
+    if((prot&PROT_EXEC) && !runtime_stop_note_dynamic_exec()) return NULL;
+#endif
     if (!size || size>USER_MIN-LOW_MIN || size>SIZE_MAX-(PAGE-1)) return NULL;
     size=align_up(size,PAGE);
     write_lock();
@@ -1061,6 +1057,33 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
     read_unlock();
     return found;
 }
+#if defined(GOW3_UWP) && defined(GOW3_EMBEDDED_HOST)
+void runtime_memory_stop_lock(void) { write_lock(); }
+void runtime_memory_stop_unlock(void) { write_unlock(); }
+int runtime_memory_collect_exec_locked(int (*append)(void*,size_t)) {
+    if(!exclusive_depth || !append) return 0;
+    /* Logical VMA permissions plus actual UWP subpage permissions. The
+     * latter cover partial protect/carve failures and W^X transitions. */
+    for(size_t i=0;i<vma_count;++i) {
+        Vma *v=&vmas[i];
+        if(v->kind!=KIND_RESERVED && (v->prot&4) &&
+           !append((void*)v->start,v->end-v->start)) return 0;
+    }
+    uintptr_t begin=0,end=0;
+    for(size_t i=0;i<uwp_count;++i) {
+        UwpPage *p=&uwp_pages[i];
+        if(!p->mapped) continue;
+        for(unsigned j=0;j<4;++j) {
+            if(!(p->protection[j]&PROT_EXEC)) continue;
+            uintptr_t at=p->address+j*4096;
+            if(end==at && begin) { end+=4096; continue; }
+            if(begin && !append((void*)begin,end-begin)) return 0;
+            begin=at; end=at+4096;
+        }
+    }
+    return !begin || append((void*)begin,end-begin);
+}
+#endif
 /* GPU page tracking: restrict host access, never beyond the guest's own protection. */
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {
     read_lock();

@@ -10,6 +10,11 @@ void runtime_stop_end_mutation(void);
 int runtime_stop_register_exec(void *base,size_t size);
 void runtime_stop_publish_code(void);
 int runtime_stop_note_dynamic_exec(void);
+int runtime_stop_exec_revoked(void);
+/* Coordinator only; freeze the VMA/pager while publishing executable ranges. */
+void runtime_memory_stop_lock(void);
+void runtime_memory_stop_unlock(void);
+int runtime_memory_collect_exec_locked(int (*append)(void*,size_t));
 int runtime_stop_request_terminal(void);
 int runtime_stop_handle_execute_fault(void *exception_info);
 int runtime_stop_reset_quiescent(void);

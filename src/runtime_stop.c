@@ -36,7 +36,7 @@ static int seal_mutation_admission(void) {
     ReleaseSRWLockExclusive(&mutation_lock);
     return ok;
 }
-typedef struct { uintptr_t begin,end; } CodeRange;
+typedef struct { uintptr_t begin,end; int dynamic; } CodeRange;
 static SRWLOCK code_lock=SRWLOCK_INIT;
 static CodeRange *ranges;
 static size_t range_count,range_capacity;
@@ -54,9 +54,9 @@ int runtime_stop_note_dynamic_exec(void) {
 /* 0 inactive, 1 arming, 2 armed, 3 partial. Immutable range registry
  * after publish; phase is visible before the first protection change. */
 static int trap_phase;
-int runtime_stop_register_exec(void *base,size_t size) {
+static int append_range(void *base,size_t size,int dynamic) {
     uintptr_t begin=(uintptr_t)base;
-    if(!size || size>UINTPTR_MAX-begin || code_ready) return 0;
+    if(!size || size>UINTPTR_MAX-begin) return 0;
     if(range_count==range_capacity) {
         size_t cap=range_capacity ? range_capacity*2 : 32;
         if(cap<range_capacity || cap>SIZE_MAX/sizeof(*ranges)) return 0;
@@ -64,9 +64,16 @@ int runtime_stop_register_exec(void *base,size_t size) {
         if(!p) return 0;
         ranges=p; range_capacity=cap;
     }
-    ranges[range_count++]=(CodeRange){begin,begin+size};
+    ranges[range_count++]=(CodeRange){begin,begin+size,dynamic};
     return 1;
 }
+int runtime_stop_register_exec(void *base,size_t size) {
+    return !code_ready && append_range(base,size,0);
+}
+#ifndef GOW3_NX_STANDALONE_TEST
+static int append_dynamic(void *base,size_t size) { return append_range(base,size,1); }
+#endif
+int runtime_stop_exec_revoked(void) { return __atomic_load_n(&trap_phase,__ATOMIC_ACQUIRE)!=0; }
 void runtime_stop_publish_code(void) {
     AcquireSRWLockExclusive(&code_lock);
     code_ready=1;
@@ -76,12 +83,14 @@ static int revoke_execute(CodeRange range) {
     uintptr_t at=range.begin;
     while(at<range.end) {
         MEMORY_BASIC_INFORMATION info;
-        if(!VirtualQuery((void*)at,&info,sizeof(info)) || info.State!=MEM_COMMIT ||
+        if(!VirtualQuery((void*)at,&info,sizeof(info)) ||
+           (info.State!=MEM_COMMIT && !(range.dynamic && info.State==MEM_RESERVE)) ||
            (uintptr_t)info.BaseAddress>at ||
            info.RegionSize>UINTPTR_MAX-(uintptr_t)info.BaseAddress) return 0;
         uintptr_t end=(uintptr_t)info.BaseAddress+info.RegionSize;
         if(end>range.end) end=range.end;
         if(end<=at) return 0;
+        if(info.State==MEM_RESERVE) { at=end; continue; }
         DWORD access=info.Protect&0xff, replacement=0;
         if(access==PAGE_EXECUTE || access==PAGE_EXECUTE_READ) replacement=PAGE_READONLY;
         else if(access==PAGE_EXECUTE_READWRITE) replacement=PAGE_READWRITE;
@@ -113,6 +122,21 @@ int runtime_stop_request_terminal(void) {
     int cancel=runtime_request_guest_stop();
     int ok=1;
     if(__atomic_load_n(&trap_phase,__ATOMIC_ACQUIRE)!=2) {
+#ifndef GOW3_NX_STANDALONE_TEST
+        /* Freeze the VM table and all pager/GPU protection changes while
+         * collecting dynamic executable subpages and publishing the trap.
+         * The VEH reads only the immutable snapshot, never the VM lock. */
+        runtime_memory_stop_lock();
+        if(!runtime_stop_exec_revoked()) {
+            const size_t before=range_count;
+            if(!runtime_memory_collect_exec_locked(append_dynamic)) {
+                range_count=before;
+                runtime_memory_stop_unlock();
+                ReleaseSRWLockExclusive(&code_lock);
+                return 0;
+            }
+        }
+#endif
         __atomic_store_n(&trap_phase,1,__ATOMIC_RELEASE);
         for(size_t i=0;i<range_count;++i) {
             if(!revoke_execute(ranges[i])) {
@@ -122,6 +146,9 @@ int runtime_stop_request_terminal(void) {
         }
         /* No rollback after threads may have left. Retry remaining ranges. */
         __atomic_store_n(&trap_phase,ok ? 2 : 3,__ATOMIC_RELEASE);
+#ifndef GOW3_NX_STANDALONE_TEST
+        runtime_memory_stop_unlock();
+#endif
     }
     ReleaseSRWLockExclusive(&code_lock);
     return ok && cancel;
@@ -137,17 +164,26 @@ int runtime_stop_handle_execute_fault(void *exception_info) {
     /* An x64 instruction may cross a page boundary. Check both its start
      * and the reported fetch address rather than requiring equality. */
     if(fetch<pc || fetch-pc>=15) return 0;
-    int own_pc=0,own_fetch=0;
+    int own_pc=0,own_fetch=0,dynamic_fetch=0;
     for(size_t i=0;i<range_count;++i) {
         if(pc>=ranges[i].begin && pc<ranges[i].end) own_pc=1;
-        if(fetch>=ranges[i].begin && fetch<ranges[i].end) own_fetch=1;
+        if(fetch>=ranges[i].begin && fetch<ranges[i].end) {
+            own_fetch=1;
+            if(ranges[i].dynamic) dynamic_fetch=1;
+        }
     }
     if(!own_pc || !own_fetch) return 0;
     /* An unrelated execute fault on a still-executable page is not a stop. */
     MEMORY_BASIC_INFORMATION page;
-    if(!VirtualQuery((void*)fetch,&page,sizeof(page)) || page.State!=MEM_COMMIT) return -1;
-    DWORD access=page.Protect&0xff;
-    if(access!=PAGE_READONLY && access!=PAGE_READWRITE && access!=PAGE_WRITECOPY) return -1;
+    if(!VirtualQuery((void*)fetch,&page,sizeof(page))) return -1;
+    if(page.State==MEM_RESERVE && dynamic_fetch) {
+        /* Lazy guest executable page, deliberately never committed on stop. */
+    } else {
+        if(page.State!=MEM_COMMIT) return -1;
+        DWORD access=page.Protect&0xff;
+        if(access!=PAGE_READONLY && access!=PAGE_READWRITE && access!=PAGE_WRITECOPY &&
+           !(dynamic_fetch && access==PAGE_NOACCESS)) return -1;
+    }
     if(runtime_fault_recover) return -1;
     unsigned long long *target=runtime_guest_callback_target();
     if(!target) target=gow3_probe_main_boundary();
@@ -165,6 +201,7 @@ int runtime_stop_handle_execute_fault(void *exception_info) {
 int runtime_stop_register_exec(void *base,size_t size) { (void)base; (void)size; return 1; }
 void runtime_stop_publish_code(void) {}
 int runtime_stop_note_dynamic_exec(void) { return 1; }
+int runtime_stop_exec_revoked(void) { return 0; }
 int runtime_stop_request_terminal(void) { return runtime_request_guest_stop(); }
 int runtime_stop_handle_execute_fault(void *info) { (void)info; return 0; }
 #endif

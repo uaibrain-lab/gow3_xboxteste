@@ -12,6 +12,9 @@ static void uwp_fail(const char *what,uintptr_t address);
 static UwpPage *uwp_page(uintptr_t address);
 static int uwp_promote(UwpPhysical *physical,uint64_t offset);
 static DWORD win_prot(int prot) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_stop_exec_revoked()) prot &= ~PROT_EXEC;
+#endif
     if(prot&PROT_EXEC) return PAGE_EXECUTE_READ;
     if(prot&PROT_WRITE) return PAGE_READWRITE;
     return (prot&PROT_READ) ? PAGE_READONLY : PAGE_NOACCESS;
@@ -114,6 +117,9 @@ static int uwp_commit(UwpPage *page) {
 }
 int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest_code) {
     read_lock();
+#ifdef GOW3_EMBEDDED_HOST
+    if(access==8 && runtime_stop_exec_revoked()) { read_unlock(); return 0; }
+#endif
     AcquireSRWLockExclusive(&uwp_commit_lock);
     UwpPage *page=uwp_page(address);
     int handled=0;

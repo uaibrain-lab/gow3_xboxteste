@@ -367,6 +367,11 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
         for(uint64_t m=0;m<module_count&&!guest_code;++m)
             guest_code=fault_pc>=modules[m].base && fault_pc-modules[m].base<modules[m].size;
         if (runtime_memory_handle_commit_fault_at((uintptr_t)record->ExceptionInformation[1],(int)record->ExceptionInformation[0],guest_code)) return EXCEPTION_CONTINUE_EXECUTION;
+#ifdef GOW3_EMBEDDED_HOST
+        /* Stop may have been published while this fault waited for the VM lock. */
+        stop_fault=runtime_stop_handle_execute_fault(info);
+        if(stop_fault) return stop_fault>0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+#endif
 #endif
         /* GPU page tracking resolves protection faults on committed guest pages. */
         if (gpu_enabled && spartanportgpu_handle_fault(info,(void *)record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
