@@ -180,6 +180,17 @@ void Load() {
     // config; never inherit previous guest pointers or absent config keys.
     v.~Values();
     new (&v) Values{};
+    // Inherit Arara preferences for keys not explicitly saved by the player.
+    if (const char* shown = std::getenv("SPARTAN_HOST_HUD_DEFAULT");
+        shown && (std::strcmp(shown,"0")==0 || std::strcmp(shown,"1")==0)) {
+        const char* items = std::getenv("SPARTAN_HOST_HUD_ITEMS");
+        char* end = nullptr;
+        const auto mask = items ? std::strtoul(items, &end, 10) : 128ul;
+        if (items && end != items && *end == '\0' && mask <= 127ul) {
+            v.show_fps = shown[0] == '1' && mask != 0;
+            v.overlay_items = static_cast<unsigned>(mask);
+        }
+    }
 #endif
     if (FILE* file = std::fopen(Path(), "r")) {
         char line[256];

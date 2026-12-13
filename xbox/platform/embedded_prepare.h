@@ -36,6 +36,9 @@ unsigned gow3_uwp_boot_plan_argc(const Gow3BootPlan *plan);
 const char *gow3_uwp_boot_plan_argument(const Gow3BootPlan *plan,unsigned index);
 const char *gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan *plan);
 void gow3_uwp_destroy_boot_plan(Gow3BootPlan *plan);
+// Optional ABI v1 extension. Set before run, while the caller exclusively owns
+// the plan. Saved game settings override these inherited defaults.
+int gow3_uwp_boot_plan_set_hud_defaults(Gow3BootPlan *plan,int shown,unsigned items);
 // Apply original loader environment for one exclusive motor session.
 // Does not start the guest, pager or renderer. Must precede those components.
 // Host must serialize access to SPARTAN_* process variables; restore only

@@ -584,6 +584,8 @@ struct Gow3BootPlan {
     std::string resolution;
     std::string direct_memory;
     std::string dump,engine_root,user;
+    int hud_default_shown = -1;
+    unsigned hud_default_items = 0;
 };
 
 static bool known_resolution(const std::string& name) {
@@ -658,6 +660,15 @@ extern "C" const char* gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan* plan
     return plan?plan->direct_memory.c_str():nullptr;
 }
 extern "C" void gow3_uwp_destroy_boot_plan(Gow3BootPlan* plan) { delete plan; }
+
+// Optional ABI extension: mutate only the caller-owned plan before execution.
+// Mask uses SpartanPerfStats item bits, not the host's overlay bit positions.
+extern "C" int gow3_uwp_boot_plan_set_hud_defaults(Gow3BootPlan* plan,int shown,unsigned items) {
+    if(!plan||(shown!=0&&shown!=1)||(items&~127u)) return 0;
+    plan->hud_default_shown=shown;
+    plan->hud_default_items=items;
+    return 1;
+}
 
 // The original engine consumes process environment variables. A host must
 // serialize all GoW3 sessions and must not mutate these variables concurrently.
@@ -750,6 +761,12 @@ std::map<std::string,std::string> embedded_environment(const Gow3BootPlan& plan)
         {"SPARTAN_UWP_RENDER_RES",plan.resolution},{"SPARTAN_DMEM_MB",plan.direct_memory},
         {"SPARTAN_ENGINE_FPS","60"},{"SPARTAN_VBLANK_HZ","60"}
     };
+    // Scoped to this boot plan; the existing environment transaction restores
+    // the previous process values on release. Empty values disable inheritance.
+    values["SPARTAN_HOST_HUD_DEFAULT"] = plan.hud_default_shown < 0 ? "" :
+        std::to_string(plan.hud_default_shown);
+    values["SPARTAN_HOST_HUD_ITEMS"] = plan.hud_default_shown < 0 ? "" :
+        std::to_string(plan.hud_default_items);
     // Exactly the three booleans written by Arara's GoW3 graphics page.
     // Resolution is already validated by the boot plan; no debug override.
     std::ifstream config(winrt::to_hstring(plan.user+"\\graphics.cfg").c_str());
