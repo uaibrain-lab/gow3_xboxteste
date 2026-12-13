@@ -283,7 +283,7 @@ void runtime_memory_start_paging(void) {
     if(uwp_swap_started||uwp_pager_closed) { pthread_mutex_unlock(&uwp_pager_lock); return; }
     const char *enabled=getenv("SPARTAN_UWP_SWAP");
     if(enabled && *enabled=='0') { uwp_swap_disabled=1; puts("UWP swap: disabled by private setting"); pthread_mutex_unlock(&uwp_pager_lock); return; }
-    runtime_memory_reserve();
+    if(pool()) { pthread_mutex_unlock(&uwp_pager_lock); return; }
     if(!uwp_swap_open()) { puts("UWP swap: pager could not start"); pthread_mutex_unlock(&uwp_pager_lock); return; }
     __atomic_store_n(&uwp_pager_stop,0,__ATOMIC_RELEASE);
     if(pthread_create(&uwp_pager_thread,NULL,uwp_pager,NULL)) {

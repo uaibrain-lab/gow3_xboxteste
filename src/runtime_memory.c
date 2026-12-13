@@ -368,13 +368,25 @@ static size_t vma_index(uintptr_t a) { /* first VMA with end > a */
     while (lo<hi) { size_t mid=(lo+hi)/2; if (vmas[mid].end<=a) lo=mid+1; else hi=mid; }
     return lo;
 }
-static int vma_insert(size_t at, Vma v) {
-    if (vma_count==vma_capacity) {
-        size_t capacity=vma_capacity ? vma_capacity*2 : 256;
-        Vma *next=realloc(vmas,capacity*sizeof(*vmas));
-        if (!next) return -1;
-        vmas=next; vma_capacity=capacity;
+/* Reserve metadata before changing host mappings. A failed allocation
+ * must not leave a host mapping missing from the guest VMA table. */
+static int vma_reserve(size_t extra) {
+    if(extra>SIZE_MAX-vma_count) return -1;
+    const size_t need=vma_count+extra;
+    if(need<=vma_capacity) return 0;
+    if(need>SIZE_MAX/sizeof(*vmas)) return -1;
+    size_t capacity=vma_capacity ? vma_capacity : 256;
+    while(capacity<need) {
+        if(capacity>SIZE_MAX/sizeof(*vmas)/2) { capacity=need; break; }
+        capacity*=2;
     }
+    Vma *next=realloc(vmas,capacity*sizeof(*vmas));
+    if(!next) return -1;
+    vmas=next; vma_capacity=capacity;
+    return 0;
+}
+static int vma_insert(size_t at, Vma v) {
+    if(vma_reserve(1)) return -1;
     memmove(vmas+at+1,vmas+at,(vma_count-at)*sizeof(*vmas));
     vmas[at]=v; ++vma_count; return 0;
 }
@@ -384,6 +396,7 @@ static void vma_erase(size_t at, size_t n) {
 static int split_at(uintptr_t a) {
     size_t i=vma_index(a);
     if (i==vma_count || vmas[i].start>=a) return 0;
+    if(vma_reserve(1)) return -1;
     Vma right=vmas[i];
     right.start=a;
     if (right.kind==KIND_DIRECT || right.kind==KIND_FLEXIBLE) right.phys+=a-vmas[i].start;
@@ -453,6 +466,9 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
         address=find_free(address,size,alignment);
         if (!address) return NO_MEMORY;
     }
+    if(address<USER_MIN || address>=USER_MAX || size>USER_MAX-address) return INVALID;
+    /* At most two edge splits plus one replacement entry. */
+    if(vma_reserve(3)) return NO_MEMORY;
     if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys)) return NO_MEMORY;
     void *mapped=(void *)address;
     drop_range(address,address+size);
@@ -530,8 +546,11 @@ static ABI int32_t direct_map_named(void **out, uint64_t size, int prot, int fla
     (void)name; return direct_map(out,size,prot,flags,physical,alignment);
 }
 static int32_t unmap_locked(uintptr_t start, uint64_t size) {
-    if (start%PAGE || !size) return INVALID;
+    if (start%PAGE || !size || start<USER_MIN || start>=USER_MAX ||
+        size>USER_MAX-start) return INVALID;
     uint64_t end=start+align_up(size,PAGE);
+    if(end>USER_MAX) return INVALID;
+    if(vma_reserve(2)) return NO_MEMORY;
     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
         if (vmas[i].kind!=KIND_RESERVED) {
             uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
@@ -571,7 +590,8 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         uint64_t length=v.end-v.start;
         if (v.kind==KIND_DIRECT && v.phys<start+size && start<v.phys+length) {
             uint64_t a=v.phys>start ? v.phys : start, b=v.phys+length<start+size ? v.phys+length : start+size;
-            unmap_locked(v.start+(a-v.phys),b-a);
+            int32_t result=unmap_locked(v.start+(a-v.phys),b-a);
+            if(result) { write_unlock(); flush_hooks(); return result; }
             i=vma_index(v.start);
             continue;
         }
@@ -642,9 +662,12 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
 #ifdef GOW3_EMBEDDED_HOST
     if(runtime_stop_exec_revoked() || runtime_guest_stop_requested()) return INVALID;
 #endif
-    uintptr_t end=start+align_up(size,PAGE);
+    if(!size || start<USER_MIN || start>=USER_MAX || size>USER_MAX-start)
+        return INVALID;
+    uintptr_t end=align_up(start+size,PAGE);
     start&=~(uintptr_t)(PAGE-1);
-    if ((prot & ~0x37) || !covered(start,end,0)) return INVALID;
+    if (end>USER_MAX || (prot & ~0x37) || !covered(start,end,0)) return INVALID;
+    if(vma_reserve(2)) return NO_MEMORY;
     if (host_protect(start,end-start,host_prot(prot))) return INVALID;
     int error; size_t i=carve(start,end,&error);
     if (error) return NO_MEMORY;

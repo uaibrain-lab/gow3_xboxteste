@@ -39,13 +39,17 @@ static UwpPage *uwp_page(uintptr_t address) {
     size_t i=uwp_index(address&~(uintptr_t)(PAGE-1));
     return i<uwp_count && uwp_pages[i].address==(address&~(uintptr_t)(PAGE-1)) ? &uwp_pages[i] : NULL;
 }
-void runtime_memory_reserve(void) {
-    if(uwp_physical) return;
+static int pool(void) {
+    if(uwp_physical) return 0;
     uwp_physical=calloc((POOL_SIZE+FLEX_SPAN)/PAGE,sizeof(*uwp_physical));
-    if(!uwp_physical) uwp_fail("physical page bookkeeping",0);
+    if(!uwp_physical) {
+        fputs("UWP memory: physical page bookkeeping allocation failed\n",stderr);
+        return -1;
+    }
     puts("UWP memory: reserving guest windows on demand; 16 KiB commit-on-touch pages");
+    return 0;
 }
-static int pool(void) { runtime_memory_reserve(); return 0; }
+void runtime_memory_reserve(void) { (void)pool(); }
 static uintptr_t uwp_available(uintptr_t address,uint64_t size) {
     for(uintptr_t at=address;at<address+size;) {
         UwpPage *own=uwp_page(at);
@@ -62,21 +66,29 @@ static uintptr_t uwp_available(uintptr_t address,uint64_t size) {
 // only when it is first used. Every host region costs time when the process is torn down: with a
 // region per reserved page, closing the game kept its window or last frame on screen for minutes.
 static int uwp_reserve(uintptr_t address,uint64_t size) {
-    if(address<USER_MIN || size>USER_MAX-address) return -1;
+    if(address<USER_MIN || address>=USER_MAX || !size || size>USER_MAX-address) return -1;
     uintptr_t end=align_up(address+size,65536);
     for(uintptr_t at=address&~(uintptr_t)65535;at<end;) {
         if(uwp_page(at)) { at+=65536; continue; }
         uintptr_t run=at;
         while(run<end && !uwp_page(run)) run+=65536;
-        if(!VirtualAlloc2FromApp(NULL,(void *)at,run-at,MEM_RESERVE|MEM_RESERVE_PLACEHOLDER,PAGE_NOACCESS,NULL,0)) return -1;
         size_t count=(run-at)/PAGE;
-        if(uwp_count+count>uwp_capacity) {
+        if(count>SIZE_MAX-uwp_count) return -1;
+        const size_t need=uwp_count+count;
+        if(need>SIZE_MAX/sizeof(*uwp_pages)) return -1;
+        if(need>uwp_capacity) {
             size_t capacity=uwp_capacity ? uwp_capacity : 256;
-            while(capacity<uwp_count+count) capacity*=2;
+            while(capacity<need) {
+                if(capacity>SIZE_MAX/sizeof(*uwp_pages)/2) { capacity=need; break; }
+                capacity*=2;
+            }
             UwpPage *next=realloc(uwp_pages,capacity*sizeof(*next));
-            if(!next) uwp_fail("virtual page bookkeeping",at);
+            if(!next) return -1;
             uwp_pages=next; uwp_capacity=capacity;
         }
+        /* Never create an untracked reservation if metadata allocation
+         * fails. Earlier successful runs remain tracked and reusable. */
+        if(!VirtualAlloc2FromApp(NULL,(void *)at,run-at,MEM_RESERVE|MEM_RESERVE_PLACEHOLDER,PAGE_NOACCESS,NULL,0)) return -1;
         size_t i=uwp_index(at);
         memmove(uwp_pages+i+count,uwp_pages+i,(uwp_count-i)*sizeof(*uwp_pages));
         for(size_t n=0;n<count;++n) uwp_pages[i+n]=(UwpPage){.address=at+n*PAGE};
@@ -230,6 +242,7 @@ static int uwp_promote(UwpPhysical *physical,uint64_t offset) {
     return 0;
 }
 static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64_t offset) {
+    if(!reserved && pool()) return -1;
     if(uwp_reserve(address,size)) return -1;
     int pageable=0;
     if(size>=(UINT64_C(256)<<20) && offset<POOL_SIZE && !(prot&PROT_EXEC))
