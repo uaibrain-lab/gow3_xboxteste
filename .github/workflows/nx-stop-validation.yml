@@ -1,0 +1,27 @@
+name: NX stop mechanism (isolated)
+on:
+  push:
+    branches: ['g0/nx-stop-validation-20261213']
+permissions:
+  contents: read
+jobs:
+  nx-stop:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and execute production NX mechanism without renderer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain unavailable' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -DevCmdArguments '-arch=x64 -host_arch=x64' -SkipAutomaticLocation | Out-Null
+          & clang-cl /nologo /TC /std:c11 /O2 /DGOW3_EMBEDDED_HOST /DGOW3_EXPERIMENTAL_NX_STOP /DGOW3_NX_STANDALONE_TEST /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Itests /Isrc /clang:-masm=att src/runtime_stop.c src/compat_win.c tests/test_nx_stop_win.c /Fe:nx-stop.exe /link WindowsApp.lib
+          if ($LASTEXITCODE -ne 0) { throw 'NX mechanism compilation/link failed' }
+          & .\nx-stop.exe
+          if ($LASTEXITCODE -ne 0) { throw 'NX mechanism execution failed' }
