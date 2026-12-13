@@ -56,8 +56,11 @@ int runtime_guest_exit_status(int *status) {
 int runtime_guest_stop_requested(void) {
     return __atomic_load_n(&guest_stop_requested,__ATOMIC_ACQUIRE);
 }
-int runtime_request_guest_stop(void) {
+void runtime_guest_stop_publish(void) {
     __atomic_store_n(&guest_stop_requested,1,__ATOMIC_RELEASE);
+}
+int runtime_request_guest_stop(void) {
+    runtime_guest_stop_publish();
     runtime_thread_close_guest_admission();
     return runtime_sema_request_stop();
 }

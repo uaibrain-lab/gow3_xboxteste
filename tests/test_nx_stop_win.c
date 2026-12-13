@@ -18,7 +18,8 @@ static CRITICAL_SECTION host_lock;
 static unsigned char *code;
 static int callback_case;
 __thread sigjmp_buf *runtime_fault_recover;
-int runtime_request_guest_stop(void) { InterlockedExchange(&stopped,1); return 1; }
+void runtime_guest_stop_publish(void) { InterlockedExchange(&stopped,1); }
+int runtime_request_guest_stop(void) { runtime_guest_stop_publish(); return 1; }
 int runtime_guest_stop_requested(void) { return InterlockedCompareExchange(&stopped,0,0)!=0; }
 unsigned long long *runtime_guest_callback_target(void) {
     return callback_case && boundary ? boundary->jump : NULL;

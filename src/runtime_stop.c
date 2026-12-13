@@ -29,6 +29,14 @@ void runtime_stop_end_mutation(void) {
 #ifdef GOW3_EXPERIMENTAL_NX_STOP
 /* Experimental until the write admission, callback coverage and UWP
  * execution-fault contract have been validated together. */
+/* Release a provisional seal only before any terminal stop was published.
+ * After a native exit or partial arm the session is irrevocably terminal. */
+static void undo_provisional_seal(void) {
+    AcquireSRWLockExclusive(&mutation_lock);
+    if(!runtime_guest_stop_requested() && !mutation_accounting_failed)
+        mutation_sealed=0;
+    ReleaseSRWLockExclusive(&mutation_lock);
+}
 static int seal_mutation_admission(void) {
     AcquireSRWLockExclusive(&mutation_lock);
     int ok=!mutation_leases && !mutation_accounting_failed;
@@ -117,9 +125,6 @@ int runtime_stop_request_terminal(void) {
         ReleaseSRWLockExclusive(&code_lock);
         return ok;
     }
-    /* Publish cancellation before the first execute fault: every worker
-     * recovering through its boundary must run terminal owner cleanup. */
-    int cancel=runtime_request_guest_stop();
     int ok=1;
     if(__atomic_load_n(&trap_phase,__ATOMIC_ACQUIRE)!=2) {
 #ifndef GOW3_NX_STANDALONE_TEST
@@ -132,11 +137,16 @@ int runtime_stop_request_terminal(void) {
             if(!runtime_memory_collect_exec_locked(append_dynamic)) {
                 range_count=before;
                 runtime_memory_stop_unlock();
+                undo_provisional_seal();
                 ReleaseSRWLockExclusive(&code_lock);
                 return 0;
             }
         }
 #endif
+        /* Only now is the immutable executable snapshot ready. Publish the
+         * flag without taking thread/semaphore locks under the VM lock.
+         * Every recovered owner observes stop before it leaves guest code. */
+        runtime_guest_stop_publish();
         __atomic_store_n(&trap_phase,1,__ATOMIC_RELEASE);
         for(size_t i=0;i<range_count;++i) {
             if(!revoke_execute(ranges[i])) {
@@ -150,6 +160,9 @@ int runtime_stop_request_terminal(void) {
         runtime_memory_stop_unlock();
 #endif
     }
+    /* Close admission and wake waiters outside VM lock, including on
+     * partial arming. A failed inventory above leaves a live game live. */
+    int cancel=runtime_request_guest_stop();
     ReleaseSRWLockExclusive(&code_lock);
     return ok && cancel;
 }
