@@ -88,9 +88,35 @@ static int run_case(int nested) {
        !runtime_stop_reset_quiescent()) return 0;
     return 1;
 }
+/* A failed protection range must not prevent later independent code
+ * from being revoked. Retry after the failing range becomes valid. */
+static int partial_case(void) {
+    InterlockedExchange(&stopped,0);
+    unsigned char *reserved=VirtualAlloc(NULL,4096,MEM_RESERVE,PAGE_NOACCESS);
+    unsigned char *valid=VirtualAlloc(NULL,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    if(!reserved || !valid) return 0;
+    valid[0]=0xc3;
+    DWORD old;
+    if(!VirtualProtect(valid,4096,PAGE_EXECUTE_READ,&old) ||
+       !runtime_stop_register_exec(reserved,4096) ||
+       !runtime_stop_register_exec(valid,4096)) return 0;
+    runtime_stop_publish_code();
+    if(runtime_stop_request_terminal() || !runtime_guest_stop_requested() ||
+       !runtime_stop_exec_revoked() || runtime_stop_begin_mutation()) return 0;
+    MEMORY_BASIC_INFORMATION info;
+    if(!VirtualQuery(valid,&info,sizeof(info)) ||
+       (info.Protect&0xff)!=PAGE_READONLY) return 0;
+    if(!VirtualAlloc(reserved,4096,MEM_COMMIT,PAGE_READWRITE) ||
+       !VirtualProtect(reserved,4096,PAGE_EXECUTE_READ,&old) ||
+       !runtime_stop_request_terminal()) return 0;
+    if(!VirtualQuery(reserved,&info,sizeof(info)) ||
+       (info.Protect&0xff)!=PAGE_READONLY) return 0;
+    return VirtualFree(reserved,0,MEM_RELEASE) &&
+           VirtualFree(valid,0,MEM_RELEASE) && runtime_stop_reset_quiescent();
+}
 int main(void) {
     InitializeCriticalSection(&host_lock);
-    if(!run_case(0) || !run_case(1)) {
+    if(!run_case(0) || !run_case(1) || !partial_case()) {
         fputs("NX stop test failed\n",stderr);
         return 1;
     }
@@ -103,6 +129,6 @@ int main(void) {
         return 1;
     }
     DeleteCriticalSection(&host_lock);
-    puts("NX stop: spin exit, host lock, mutation gate, second session, unknown-code gate passed");
+    puts("NX stop: spin exit, host lock, mutation gate, second session, partial-arm retry, unknown-code gate passed");
     return 0;
 }
