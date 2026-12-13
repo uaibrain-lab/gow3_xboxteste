@@ -202,8 +202,13 @@ static ABI __attribute__((noreturn)) void hard_exit(int status) {
 }
 static ABI __attribute__((noreturn)) void raise_exception(uint32_t code,uint64_t argument) {
     fprintf(stderr,"STOP: guest raised debug exception code=0x%x argument=0x%llx\n",code,(unsigned long long)argument);
+#ifdef GOW3_EMBEDDED_HOST
+    /* Direct guest import: no host resource or lock is held here. */
+    runtime_guest_process_exit(23);
+#else
     runtime_report();
     exit(23);
+#endif
 }
 /* The process was started without arguments other than its own name. */
 static const char *guest_argv[]={"eboot.bin",NULL};
@@ -229,8 +234,13 @@ static ABI int32_t is_signal_return(uint64_t pc) { (void)pc; return 0; }
 static ABI void pthread_cxa_finalize(void *dso) { (void)dso; }
 static ABI __attribute__((noreturn)) void unwind_resume(void) {
     fputs("STOP: guest C++ exception unwinding (sigreturn/__Ux86_64_setcontext) is not supported\n",stderr);
+#ifdef GOW3_EMBEDDED_HOST
+    /* Direct guest import: no host resource or lock is held here. */
+    runtime_guest_process_exit(23);
+#else
     runtime_report();
     exit(23);
+#endif
 }
 static ABI int32_t print_backtrace(void) {
     fputs("Runtime: guest requested a backtrace (not available)\n",stderr);

@@ -57,7 +57,11 @@ static int32_t error(int e) {
 #ifdef GOW3_EMBEDDED_HOST
     case ECANCELED: code=85; break;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    default: fprintf(stderr,"Runtime: unmapped rwlock error %d\n",e); code=22; break;
+#else
     default: fprintf(stderr,"STOP: unmapped rwlock error %d\n",e); exit(21);
+#endif
     }
     return (int32_t)(UINT32_C(0x80020000)|code);
 }
@@ -75,7 +79,14 @@ static int create_locked(Rwlock **out) {
 }
 static ABI int32_t rw_init(Rwlock **out, void *const *attr, const char *name) {
     if (!out || (attr && !*attr)) return error(EINVAL);
-    if (attr) { fputs("STOP: non-default PS4 rwlock attributes are not implemented\n",stderr); exit(21); }
+    if (attr) {
+        fputs("Runtime: non-default PS4 rwlock attributes are not implemented\n",stderr);
+#ifdef GOW3_EMBEDDED_HOST
+        return error(EINVAL);
+#else
+        exit(21);
+#endif
+    }
     pthread_mutex_lock(&registry_lock);
     /* POSIX allows uninitialized storage, so never read *out during init. */
     int e=create_locked(out);

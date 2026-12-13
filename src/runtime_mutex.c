@@ -131,7 +131,12 @@ static int32_t orbis_error(int e) {
 #ifdef GOW3_EMBEDDED_HOST
     case ECANCELED: code=85; break;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    case ETIMEDOUT: code=60; break;
+    default: fprintf(stderr,"Runtime: unmapped host pthread error %d\n",e); code=22; break;
+#else
     default: fprintf(stderr, "STOP: unmapped host pthread error %d\n", e); exit(21);
+#endif
     }
     return (int32_t)(UINT32_C(0x80020000) | code);
 }

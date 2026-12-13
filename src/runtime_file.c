@@ -191,17 +191,31 @@ static Listing *list_directory(const char *path) {
     DIR *d=opendir(path);
     if (!d) return NULL;
     Listing *l=calloc(1,sizeof(*l));
+    if(!l) { closedir(d); errno=ENOMEM; return NULL; }
     size_t capacity=0,bytes=0,cap_names=0;
     struct dirent *e;
     while (l && (e=readdir(d))) {
         size_t n=strlen(e->d_name)+1;
         if (l->count==capacity) {
-            capacity=capacity ? capacity*2 : 64;
-            l->offsets=realloc(l->offsets,capacity*sizeof(size_t));
-            l->types=realloc(l->types,capacity);
+            if(capacity>SIZE_MAX/2) goto oom;
+            size_t next=capacity ? capacity*2 : 64;
+            if(next>SIZE_MAX/sizeof(size_t)) goto oom;
+            void *offsets=realloc(l->offsets,next*sizeof(size_t));
+            if(!offsets) goto oom;
+            l->offsets=offsets;
+            void *types=realloc(l->types,next);
+            if(!types) goto oom;
+            l->types=types;
+            capacity=next;
         }
-        if (bytes+n>cap_names) { cap_names=(bytes+n)*2; l->names=realloc(l->names,cap_names); }
-        if (!l->offsets || !l->types || !l->names) { fputs("Out of memory listing directory\n",stderr); exit(1); }
+        if(n>SIZE_MAX-bytes) goto oom;
+        if (bytes+n>cap_names) {
+            size_t need=bytes+n;
+            size_t next=need<=SIZE_MAX/2 ? need*2 : need;
+            void *names=realloc(l->names,next);
+            if(!names) goto oom;
+            l->names=names; cap_names=next;
+        }
         memcpy(l->names+bytes,e->d_name,n);
         l->offsets[l->count]=bytes;
 #ifdef _WIN32
@@ -222,6 +236,11 @@ static Listing *list_directory(const char *path) {
     }
     closedir(d);
     return l;
+oom:
+    closedir(d);
+    free_listing(l);
+    errno=ENOMEM;
+    return NULL;
 }
 static void convert_stat(const HostStat *s,GuestStat *g) {
     memset(g,0,sizeof(*g));
@@ -271,7 +290,7 @@ static int64_t do_open_impl(const char *guest,int flags,int mode) {
     int host=-1;
     if (!host_stat(path,&s) && S_ISDIR(s.st_mode)) {
         if (flags&3) return -EISDIR;
-        if (!(dir=list_directory(path))) return -EACCES;
+        if (!(dir=list_directory(path))) return -(errno ? errno : EACCES);
     } else if (flags&0x20000) {
         e=errno==ENOENT ? ENOENT : ENOTDIR;
         if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
@@ -294,7 +313,10 @@ static int64_t do_open_impl(const char *guest,int flags,int mode) {
     }
     struct stat s;
     Listing *dir=NULL;
-    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) {
+        dir=list_directory(path);
+        if(!dir) { int err=errno ? errno : EACCES; close(host); return -err; }
+    }
 #endif
     pthread_mutex_lock(&lock);
     int fd=-1;
