@@ -26,6 +26,13 @@ void runtime_stop_end_mutation(void) {
     else mutation_accounting_failed=1;
     ReleaseSRWLockExclusive(&mutation_lock);
 }
+static int seal_mutation_admission(void) {
+    AcquireSRWLockExclusive(&mutation_lock);
+    int ok=!mutation_leases && !mutation_accounting_failed;
+    if(ok) mutation_sealed=1;
+    ReleaseSRWLockExclusive(&mutation_lock);
+    return ok;
+}
 /* Shared by terminal NX and contained synchronous guest exceptions.
  * Caller must establish instruction provenance before using this helper. */
 int runtime_stop_prepare_boundary_redirect(void *exception_info) {
@@ -77,13 +84,7 @@ static void undo_provisional_seal(void) {
         mutation_sealed=0;
     ReleaseSRWLockExclusive(&mutation_lock);
 }
-static int seal_mutation_admission(void) {
-    AcquireSRWLockExclusive(&mutation_lock);
-    int ok=!mutation_leases && !mutation_accounting_failed;
-    if(ok) mutation_sealed=1;
-    ReleaseSRWLockExclusive(&mutation_lock);
-    return ok;
-}
+
 typedef struct { uintptr_t begin,end; int dynamic; } CodeRange;
 static SRWLOCK code_lock=SRWLOCK_INIT;
 static CodeRange *ranges;
@@ -250,7 +251,11 @@ int runtime_stop_register_exec(void *base,size_t size) { (void)base; (void)size;
 void runtime_stop_publish_code(void) {}
 int runtime_stop_note_dynamic_exec(void) { return 1; }
 int runtime_stop_exec_revoked(void) { return 0; }
-int runtime_stop_request_terminal(void) { return runtime_request_guest_stop(); }
+int runtime_stop_request_terminal(void) {
+    /* Cooperative user stop has the same save admission contract as NX. */
+    if(!seal_mutation_admission()) return 0;
+    return runtime_request_guest_stop();
+}
 int runtime_stop_handle_execute_fault(void *info) { (void)info; return 0; }
 #endif
 int runtime_stop_reset_quiescent(void) {

@@ -911,7 +911,7 @@ extern "C" int gow3_uwp_release_session_quiescent(unsigned* pending_stage) {
                 if (!runtime_thread_all_drained()) runtime_stop_request_terminal();
                 ok=runtime_request_guest_stop() &&
                    runtime_thread_all_drained() && gow3_avplayer_shutdown_orphans_quiescent() &&
-                   gow3_avplayer_quiescent();
+                   gow3_avplayer_quiescent() && runtime_thread_all_drained();
                 break;
             case GOW3_RELEASE_WINDOW_PUMP:
                 ok=spartanportgpu_stop_window_pump()!=0; break;

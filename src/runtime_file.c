@@ -108,6 +108,7 @@ void runtime_file_profile_report(void) {
 }
 
 int runtime_file_mount_access(const char *guest,const char *host,int read_only) {
+    if(!guest || !host || !*guest || !*host || strlen(guest)>=64 || strlen(host)>=512) return -1;
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
         snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);

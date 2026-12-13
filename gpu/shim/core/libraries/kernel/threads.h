@@ -33,6 +33,7 @@ class Thread {
     struct Completion {
         std::atomic<bool> finished{false};
         std::atomic<int> startup{0};
+        std::atomic<bool> admitted{false};
         std::stop_source stop;
     };
     struct Context {
@@ -47,7 +48,9 @@ class Thread {
             done->startup.store(-1,std::memory_order_release);
         } else {
             done->startup.store(1,std::memory_order_release);
-            try { ctx->func(done->stop.get_token()); }
+            // Creator owns the native handle before any callback starts.
+            while(!done->admitted.load(std::memory_order_acquire)) ::Sleep(1);
+            try { if(!done->stop.stop_requested()) ctx->func(done->stop.get_token()); }
             catch (...) {
                 std::fprintf(stderr,"HLE thread: worker failed\n");
                 runtime_request_guest_stop();
@@ -78,7 +81,7 @@ public:
         try {
             completion=std::make_shared<Completion>();
             ctx=new Context{completion,std::move(func)};
-        } catch (...) { return false; }
+        } catch (...) { completion.reset(); return false; }
         // No STACK_SIZE_PARAM_IS_A_RESERVATION: dwStackSize is commit size.
         native=CreateThread(nullptr,8u*1024u*1024u,&Entry,ctx,0,&native_id);
         if(!native) {
@@ -90,6 +93,7 @@ public:
             if(WaitForSingleObject(native,1)==WAIT_OBJECT_0) { Join(); return false; }
         }
         if(completion->startup.load(std::memory_order_acquire)<0) { Join(); return false; }
+        completion->admitted.store(true,std::memory_order_release);
         return true;
     }
     void Join() {

@@ -320,6 +320,11 @@ void runtime_thread_attach_main(void) {
 /* Only dedicated loader worker, before native module initialization. */
 int runtime_thread_attach_main_checked(void) {
     if (current) return 0;
+#ifdef GOW3_EMBEDDED_HOST
+    if(!runtime_thread_attach_host_checked("main")) return 0;
+    set_host_name("main");
+    return 1;
+#else
     GuestThread *t=new_thread();
     if (!t) return 0;
     t->host=pthread_self(); t->host_owned=1;
@@ -328,6 +333,7 @@ int runtime_thread_attach_main_checked(void) {
     publish(t);
     set_host_name(t->name);
     return 1;
+#endif
 }
 #endif
 #ifdef GOW3_UWP

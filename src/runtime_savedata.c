@@ -231,8 +231,16 @@ static ABI int32_t save_mount2(const Mount2 *m, MountResult *result) {
 }
 static int slot_of(const MountPoint *point) {
     if (!point || strncmp(point->data,"/savedata",9)) return -1;
-    int slot=atoi(point->data+9);
-    return slot>=0 && slot<SLOTS && slots[slot].used ? slot : -1;
+    /* Exact canonical mount name only, without atoi aliases or an
+     * unbounded read beyond the fixed PS4 mount-point field. */
+    for(int slot=0;slot<SLOTS;++slot) {
+        char name[sizeof(point->data)];
+        int len=snprintf(name,sizeof(name),"/savedata%d",slot);
+        if(len>0 && (size_t)len<sizeof(name) &&
+           !memcmp(point->data,name,(size_t)len+1))
+            return slots[slot].used ? slot : -1;
+    }
+    return -1;
 }
 static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
