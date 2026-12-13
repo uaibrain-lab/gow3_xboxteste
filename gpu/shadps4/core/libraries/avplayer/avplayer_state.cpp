@@ -9,6 +9,9 @@
 #include "core/libraries/kernel/process.h"
 
 #include <magic_enum/magic_enum.hpp>
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_guest_stop_requested(void);
+#endif
 
 namespace Libraries::AvPlayer {
 
@@ -135,6 +138,9 @@ void AvPlayerState::PostInit(const AvPlayerPostInitData& post_init_data) {
 
 // Called inside GAME thread
 bool AvPlayerState::AddSource(std::string_view path, AvPlayerSourceType source_type) {
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return false;
+#endif
     if (path.empty()) {
         LOG_ERROR(Lib_AvPlayer, "File path is empty.");
         return false;
@@ -183,7 +189,22 @@ bool AvPlayerState::GetStreamInfo(u32 stream_index, AvPlayerStreamInfo& info) {
 // Called inside GAME thread
 bool AvPlayerState::Start() {
     std::unique_lock lock(m_source_mutex);
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested() || !m_up_source) return false;
+    if (m_current_state != AvState::Ready && m_current_state != AvState::Stop) {
+        // Stop takes m_source_mutex itself and may notify the game. Never
+        // recursively take a shared lock while holding its exclusive lock.
+        lock.unlock();
+        if (!Stop()) return false;
+        lock.lock();
+        if (runtime_guest_stop_requested() || !m_up_source ||
+            (m_current_state != AvState::Ready && m_current_state != AvState::Stop))
+            return false;
+    }
+    {
+#else
     if (m_current_state == AvState::Ready || m_current_state == AvState::Stop || Stop()) {
+#endif
         m_eof_stop_event_sent = false;
         SetState(AvState::Starting);
         if (!m_up_source->Start()) {
@@ -192,6 +213,10 @@ bool AvPlayerState::Start() {
             return false;
         }
         SetState(AvState::Play);
+#ifdef GOW3_EMBEDDED_HOST
+    // Notifications may synchronously reenter the player's public API.
+    lock.unlock();
+#endif
         OnPlaybackStateChanged(AvState::Play);
         return true;
     }
@@ -216,6 +241,10 @@ bool AvPlayerState::Pause() {
     if (!SetState(AvState::Pause)) {
         return false;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    // Notifications may synchronously reenter the player's public API.
+    lock.unlock();
+#endif
     OnPlaybackStateChanged(AvState::Pause);
     return true;
 }
@@ -230,6 +259,10 @@ bool AvPlayerState::Resume() {
     m_up_source->Resume();
     const auto state = m_previous_state.load();
     SetState(state);
+#ifdef GOW3_EMBEDDED_HOST
+    // Notifications may synchronously reenter the player's public API.
+    lock.unlock();
+#endif
     OnPlaybackStateChanged(state);
     return true;
 }
@@ -243,6 +276,9 @@ void AvPlayerState::AvControllerThread(std::stop_token stop) {
     Common::SetCurrentThreadName("shadPS4:AvController");
 
     while (!stop.stop_requested()) {
+#ifdef GOW3_EMBEDDED_HOST
+        if (runtime_guest_stop_requested()) break;
+#endif
         if (m_event_queue.Size() != 0) {
             ProcessEvent();
             continue;
@@ -297,6 +333,10 @@ bool AvPlayerState::Stop() {
         return false;
     }
     m_eof_stop_event_sent = true;
+#ifdef GOW3_EMBEDDED_HOST
+    // Notifications may synchronously reenter the player's public API.
+    lock.unlock();
+#endif
     OnPlaybackStateChanged(AvState::Stop);
     return true;
 }
@@ -435,6 +475,9 @@ std::optional<bool> AvPlayerState::OnBufferingCheckEvent(u32 num_frames) {
 
 // Called inside CONTROLLER thread
 void AvPlayerState::EmitEvent(AvPlayerEvents event_id, void* event_data) {
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return;
+#endif
     LOG_INFO(Lib_AvPlayer, "Sending event to the game: id = {}", magic_enum::enum_name(event_id));
     const auto callback = m_init_data.event_replacement.event_callback;
     if (callback) {
@@ -449,8 +492,11 @@ void AvPlayerState::ProcessEvent() {
         return;
     }
 
+#ifndef GOW3_EMBEDDED_HOST
     std::lock_guard guard(m_event_handler_mutex);
-
+#endif
+    // ProcessEvent is exclusively called by the single controller worker.
+    // Do not retain a host mutex across a synchronous guest notification.
     auto event = m_event_queue.Pop();
     if (!event.has_value()) {
         return;

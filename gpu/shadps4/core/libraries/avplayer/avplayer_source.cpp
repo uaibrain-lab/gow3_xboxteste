@@ -64,6 +64,14 @@ bool AvPlayerSource::Init(const AvPlayerInitData& init_data, std::string_view pa
         return false;
     }
 
+#ifdef GOW3_EMBEDDED_HOST
+    // FFmpeg's own blocking I/O may observe terminal session cancellation.
+    // This cannot interrupt a guest-provided callback already executing.
+    context->interrupt_callback.callback = [](void*) -> int {
+        return runtime_guest_stop_requested();
+    };
+    context->interrupt_callback.opaque = nullptr;
+#endif
     const auto attach_custom_io = [&]() {
         context->pb = m_up_data_streamer->GetContext();
         context->flags |= AVFMT_FLAG_CUSTOM_IO;
@@ -234,6 +242,7 @@ std::optional<bool> AvPlayerSource::HasFrames(u32 num_frames) {
 bool AvPlayerSource::Start() {
     std::unique_lock lock(m_state_mutex);
 #ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return false;
     // Natural EOF leaves joinable native handles for this owner to reap.
     if(m_demuxer_thread.Running() || m_video_decoder_thread.Running() ||
        m_audio_decoder_thread.Running()) return false;
@@ -574,6 +583,9 @@ void AvPlayerSource::DemuxerThread(std::stop_token stop) {
     LOG_INFO(Lib_AvPlayer, "Demuxer Thread started");
 
     while (!stop.stop_requested()) {
+#ifdef GOW3_EMBEDDED_HOST
+        if (runtime_guest_stop_requested()) break;
+#endif
         if (m_video_packets.Size() > 30 &&
             (!m_audio_stream_index.has_value() || m_audio_packets.Size() > 8)) {
             std::this_thread::sleep_for(milliseconds(5));
@@ -581,6 +593,9 @@ void AvPlayerSource::DemuxerThread(std::stop_token stop) {
         }
         AVPacketPtr up_packet(av_packet_alloc(), &ReleaseAVPacket);
         const auto res = av_read_frame(m_avformat_context.get(), up_packet.get());
+#ifdef GOW3_EMBEDDED_HOST
+        if (runtime_guest_stop_requested()) break;
+#endif
         if (res < 0) {
             if (res == AVERROR_EOF) {
                 if (m_is_looping) {
@@ -631,10 +646,10 @@ void AvPlayerSource::DemuxerThread(std::stop_token stop) {
 
 #ifdef GOW3_EMBEDDED_HOST
     // Await decoder completion without touching their native join handles.
-    while(!stop.stop_requested() &&
+    while(!stop.stop_requested() && !runtime_guest_stop_requested() &&
           (m_video_decoder_thread.Running() || m_audio_decoder_thread.Running()))
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if(!stop.stop_requested()) m_state.OnEOF();
+    if(!stop.stop_requested() && !runtime_guest_stop_requested()) m_state.OnEOF();
 #else
     m_video_decoder_thread.Join();
     m_audio_decoder_thread.Join();
@@ -744,8 +759,11 @@ void AvPlayerSource::VideoDecoderThread(std::stop_token stop) {
 
     LOG_INFO(Lib_AvPlayer, "Video Decoder Thread started");
     while ((!m_is_eof || m_video_packets.Size() != 0) && !stop.stop_requested()) {
+#ifdef GOW3_EMBEDDED_HOST
+        if (runtime_guest_stop_requested()) break;
+#endif
         if (m_video_packets.Size() == 0 &&
-            !m_video_packets_cv.Wait(stop, [this] { return m_video_packets.Size() != 0; })) {
+            !m_video_packets_cv.Wait(stop, [this] { return m_is_eof || m_video_packets.Size() != 0; })) {
             continue;
         }
         const auto packet = m_video_packets.Pop();
@@ -761,6 +779,9 @@ void AvPlayerSource::VideoDecoderThread(std::stop_token stop) {
             return;
         }
         while (res >= 0) {
+#ifdef GOW3_EMBEDDED_HOST
+            if (stop.stop_requested() || runtime_guest_stop_requested()) break;
+#endif
             if (m_video_buffers.Size() == 0 &&
                 !m_video_buffers_cv.Wait(stop, [this] { return m_video_buffers.Size() != 0; })) {
                 break;
@@ -869,8 +890,11 @@ void AvPlayerSource::AudioDecoderThread(std::stop_token stop) {
 
     LOG_INFO(Lib_AvPlayer, "Audio Decoder Thread started");
     while ((!m_is_eof || m_audio_packets.Size() != 0) && !stop.stop_requested()) {
+#ifdef GOW3_EMBEDDED_HOST
+        if (runtime_guest_stop_requested()) break;
+#endif
         if (m_audio_packets.Size() == 0 &&
-            !m_audio_packets_cv.Wait(stop, [this] { return m_audio_packets.Size() != 0; })) {
+            !m_audio_packets_cv.Wait(stop, [this] { return m_is_eof || m_audio_packets.Size() != 0; })) {
             continue;
         }
         const auto packet = m_audio_packets.Pop();
@@ -885,6 +909,9 @@ void AvPlayerSource::AudioDecoderThread(std::stop_token stop) {
             return;
         }
         while (res >= 0) {
+#ifdef GOW3_EMBEDDED_HOST
+            if (stop.stop_requested() || runtime_guest_stop_requested()) break;
+#endif
             if (m_audio_buffers.Size() == 0 &&
                 !m_audio_buffers_cv.Wait(stop, [this] { return m_audio_buffers.Size() != 0; })) {
                 break;

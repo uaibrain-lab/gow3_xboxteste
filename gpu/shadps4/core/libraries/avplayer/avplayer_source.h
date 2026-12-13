@@ -19,6 +19,10 @@
 #include "core/libraries/avplayer/avplayer_data_streamer.h"
 #include "core/libraries/kernel/threads.h"
 
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_guest_stop_requested(void);
+#endif
+
 struct AVCodecContext;
 struct AVFormatContext;
 struct AVFrame;
@@ -126,7 +130,18 @@ public:
     template <class Pred>
     bool Wait(std::stop_token stop, Pred pred) {
         std::unique_lock lock(m_mutex);
+#ifdef GOW3_EMBEDDED_HOST
+        // Global session stop does not own the individual jthread token.
+        // Poll the shared flag at bounded intervals without leaving a mutex
+        // held when returning to the decoder.
+        while (!stop.stop_requested() && !runtime_guest_stop_requested()) {
+            if (pred()) return true;
+            m_cv.wait_for(lock, stop, std::chrono::milliseconds(20), pred);
+        }
+        return false;
+#else
         return m_cv.wait(lock, std::move(stop), std::move(pred));
+#endif
     }
 
     template <class Pred, class Rep, class Period>

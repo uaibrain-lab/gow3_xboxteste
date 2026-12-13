@@ -10,6 +10,10 @@ extern "C" {
 #include <libavutil/mem.h>
 }
 
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_guest_stop_requested(void);
+#endif
+
 constexpr u32 AVPLAYER_AVIO_BUFFER_SIZE = 4096;
 
 namespace Libraries::AvPlayer {
@@ -48,6 +52,9 @@ void AvPlayerFileStreamer::Reset() {
 }
 
 s32 AvPlayerFileStreamer::ReadPacket(void* opaque, u8* buffer, s32 size) {
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return AVERROR_EXIT;
+#endif
     const auto self = reinterpret_cast<AvPlayerFileStreamer*>(opaque);
     if (self->m_position >= self->m_file_size) {
         return AVERROR_EOF;
@@ -58,6 +65,7 @@ s32 AvPlayerFileStreamer::ReadPacket(void* opaque, u8* buffer, s32 size) {
     const auto read_offset = self->m_file_replacement.read_offset;
     const auto ptr = self->m_file_replacement.object_ptr;
     const auto bytes_read = read_offset(ptr, buffer, self->m_position, size);
+    if (bytes_read < 0) return bytes_read;
     if (bytes_read == 0 && size != 0) {
         return AVERROR_EOF;
     }
@@ -66,6 +74,9 @@ s32 AvPlayerFileStreamer::ReadPacket(void* opaque, u8* buffer, s32 size) {
 }
 
 s64 AvPlayerFileStreamer::Seek(void* opaque, s64 offset, int whence) {
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return AVERROR_EXIT;
+#endif
     const auto self = reinterpret_cast<AvPlayerFileStreamer*>(opaque);
     if (whence & AVSEEK_SIZE) {
         return self->m_file_size;
