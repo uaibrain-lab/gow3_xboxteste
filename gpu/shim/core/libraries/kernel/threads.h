@@ -96,10 +96,10 @@ public:
         if(!native) return;
         // Callback-side Stop/Close is rejected at the AV API boundary.
         if(native_id==GetCurrentThreadId()) return;
+        // Join is also used at normal EOF, so do not request cancellation
+        // here. Stop() and RequestStop() own that separate operation.
         while(WaitForSingleObject(native,50)!=WAIT_OBJECT_0) {
-            // No detach and no guessed completion. The owner retains the
-            // handle until native exit is actually observed.
-            if(completion) completion->stop.request_stop();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         CloseHandle(native);
         native=nullptr;
