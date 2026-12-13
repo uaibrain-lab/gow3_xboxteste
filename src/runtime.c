@@ -292,14 +292,33 @@ static ABI int guard_acquire(uint64_t *guard) {
        The lock word holds a per-thread owner tag so recursion is detectable. */
     if (!guard_owner) guard_owner = atomic_fetch_add(&next_guard_owner, 1);
     for (;;) {
+#ifdef GOW3_EMBEDDED_HOST
+        /* This is a direct guest import, not an arbitrary host callback.
+         * No host lock is held here. A guard owner may already have left
+         * via NX, so waiting for its initializer is no longer meaningful.
+         * The ABI has no cancellation result (0 means initialized and 1
+         * means ownership). Leave by the nearest initialized guest
+         * boundary instead of fabricating either successful result. */
+        if (runtime_guest_stop_requested()) {
+            runtime_guest_callback_exit();
+            gow3_probe_exit_main(0);
+            runtime_thread_exit_guest_current(NULL);
+            fputs("STOP: static initialization cancellation outside guest boundary\n",stderr);
+            abort();
+        }
+#endif
         uint64_t expected = 0;
         if (atomic_load_explicit(state, memory_order_acquire) & 1) return 0;
         if (atomic_compare_exchange_strong_explicit(state, &expected, (uint64_t)guard_owner << 32,
                                                     memory_order_acq_rel, memory_order_acquire)) break;
         if (expected & 1) return 0;
         if ((uint32_t)(expected >> 32) == guard_owner) {
-            fputs("STOP: recursive/concurrent static initialization is not supported yet\n", stderr);
+            fputs("STOP: recursive static initialization is not supported yet\n", stderr);
+#ifdef GOW3_EMBEDDED_HOST
+            runtime_guest_process_exit(21);
+#else
             exit(21);
+#endif
         }
         sched_yield(); /* another thread is running the initializer */
     }
