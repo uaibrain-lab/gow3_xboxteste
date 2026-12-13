@@ -412,9 +412,10 @@ bool AvPlayerSource::GetVideoData(AvPlayerFrameInfoEx& video_info) {
     }
 
     const auto current_time = CurrentTime();
-    const auto& new_frame = m_video_frames.Front();
+    const auto timestamp = m_video_frames.InspectFront([](const Frame& frame) { return frame.info.timestamp; });
+    if (!timestamp) return false;
     if (m_state.GetSyncMode() == AvPlayerAvSyncMode::Default) {
-        if (new_frame.info.timestamp > current_time) {
+        if (*timestamp > current_time) {
             return false;
         }
     }
@@ -426,6 +427,7 @@ bool AvPlayerSource::GetVideoData(AvPlayerFrameInfoEx& video_info) {
     }
 
     auto frame = m_video_frames.Pop();
+    if (!frame) return false;
     video_info = frame->info;
 
     m_current_video_frame = std::move(frame);
@@ -448,6 +450,7 @@ bool AvPlayerSource::GetAudioData(AvPlayerFrameInfo& audio_info) {
     }
 
     auto frame = m_audio_frames.Pop();
+    if (!frame) return false;
     m_last_audio_ts = frame->info.timestamp;
     m_last_data_time = std::chrono::high_resolution_clock::now();
     m_pause_duration = std::chrono::high_resolution_clock::duration(0);

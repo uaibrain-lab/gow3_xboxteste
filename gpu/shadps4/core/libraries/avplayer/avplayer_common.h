@@ -14,6 +14,15 @@
 #define AVPLAYER_IS_ERROR(x) ((x) < 0)
 
 namespace Libraries::AvPlayer {
+#ifdef GOW3_EMBEDDED_HOST
+// A synchronous callback cannot destroy/join the native player on its stack.
+struct AvGuestCallbackScope {
+    inline static thread_local unsigned depth=0;
+    AvGuestCallbackScope() { ++depth; }
+    ~AvGuestCallbackScope() { --depth; }
+    static bool Active() { return depth!=0; }
+};
+#endif
 
 enum class AvState {
     Unknown,
@@ -57,6 +66,7 @@ template <class T>
 class AvPlayerQueue {
 public:
     size_t Size() {
+        std::lock_guard guard(m_mutex);
         return m_queue.size();
     }
 
@@ -65,23 +75,28 @@ public:
         m_queue.emplace(std::forward<T>(value));
     }
 
-    T& Front() {
-        return m_queue.front();
+    template<class F>
+    auto InspectFront(F inspect) -> std::optional<decltype(inspect(std::declval<const T&>()))> {
+        std::lock_guard guard(m_mutex);
+        if (m_queue.empty()) return std::nullopt;
+        return inspect(m_queue.front());
     }
 
     std::optional<T> Pop() {
-        if (Size() == 0) {
-            return std::nullopt;
-        }
         std::lock_guard guard(m_mutex);
+        if (m_queue.empty()) return std::nullopt;
         auto result = std::move(m_queue.front());
         m_queue.pop();
         return result;
     }
 
     void Clear() {
-        std::lock_guard guard(m_mutex);
-        m_queue = {};
+        // Frame destruction may call a guest allocator: release the queue lock first.
+        std::queue<T> retired;
+        {
+            std::lock_guard guard(m_mutex);
+            retired.swap(m_queue);
+        }
     }
 
 private:

@@ -3,6 +3,7 @@
 
 #include "common/logging/log.h"
 #include "core/libraries/avplayer/avplayer.h"
+#include "core/libraries/avplayer/avplayer_common.h"
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_impl.h"
 #include "core/libraries/libs.h"
@@ -54,7 +55,7 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
 #ifdef GOW3_EMBEDDED_HOST
     // A guest callback cannot synchronously destroy the worker that is
     // invoking it. Return a real error; the external game owner may retry.
-    if(Kernel::Thread::InWorker()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+    if(Kernel::Thread::InWorker() || AvGuestCallbackScope::Active()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
 #endif
     delete handle;
 #ifdef GOW3_EMBEDDED_HOST
@@ -259,6 +260,10 @@ s32 PS4_SYSV_ABI sceAvPlayerStart(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    if (AvGuestCallbackScope::Active() || runtime_guest_stop_requested())
+        return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->Start();
 }
 
@@ -269,7 +274,7 @@ s32 PS4_SYSV_ABI sceAvPlayerStop(AvPlayerHandle handle) {
     }
 #ifdef GOW3_EMBEDDED_HOST
     // Avoid a decoder or callback synchronously waiting for itself.
-    if(Kernel::Thread::InWorker()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+    if(Kernel::Thread::InWorker() || AvGuestCallbackScope::Active()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
 #endif
     // spartanport: guest code calls this and cannot unwind a C++ exception.
     try {

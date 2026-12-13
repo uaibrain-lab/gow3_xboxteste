@@ -95,6 +95,10 @@ void AvPlayerState::DefaultEventCallback(void* opaque, AvPlayerEvents event_id, 
     const auto callback = self->m_event_replacement.event_callback;
     const auto ptr = self->m_event_replacement.object_ptr;
     if (callback != nullptr) {
+#ifdef GOW3_EMBEDDED_HOST
+        if (runtime_guest_stop_requested()) return;
+        AvGuestCallbackScope guest_callback;
+#endif
         callback(ptr, event_id, 0, event_data);
     }
 }
