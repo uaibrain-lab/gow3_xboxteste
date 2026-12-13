@@ -27,6 +27,7 @@ bool UseHostMenu();
 #ifdef GOW3_EMBEDDED_HOST
 int ToggleHostExitMenu();
 int HostExitMenuState();
+void HostExitAttemptFinished(bool terminal);
 #endif
 #ifdef GOW3_EMBEDDED_HOST
 /// After all GPU submissions and dialog producers stop; before Vulkan device destruction.

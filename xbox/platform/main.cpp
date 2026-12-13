@@ -818,6 +818,7 @@ extern "C" int runtime_memory_reset_low_cursor_quiescent(void);
 extern "C" unsigned gow3_uwp_embedded_abi_version(void) { return 1; }
 extern "C" int spartanportgpu_toggle_host_exit_menu(void);
 extern "C" int spartanportgpu_host_exit_menu_state(void);
+extern "C" void spartanportgpu_host_exit_attempt_finished(int terminal);
 extern "C" int gow3_uwp_toggle_host_exit_menu(void) {
     std::lock_guard<std::mutex> guard(embedded_run_mutex);
     return embedded_run_state==EmbeddedRunState::Running ? spartanportgpu_toggle_host_exit_menu() : 0;
@@ -882,7 +883,11 @@ extern "C" int gow3_uwp_request_guest_stop() {
        embedded_run_state==EmbeddedRunState::ReleasePending ||
        embedded_run_state==EmbeddedRunState::ReleasedTerminal ||
        embedded_run_state==EmbeddedRunState::RearmPending) return 0;
-    return runtime_stop_request_terminal();
+    const int accepted=runtime_stop_request_terminal();
+    // A partial NX arm is terminal even if its return value is false.
+    // Only a wholly reversible deferral may restore gameplay input.
+    spartanportgpu_host_exit_attempt_finished(accepted || runtime_guest_stop_requested());
+    return accepted;
 }
 
 // Internal one-shot coordinator. Caller has joined the main loader thread

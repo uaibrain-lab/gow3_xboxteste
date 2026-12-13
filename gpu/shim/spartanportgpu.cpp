@@ -640,6 +640,7 @@ extern "C" void spartanportgpu_mouse_pause_key(void) {
 #ifdef GOW3_EMBEDDED_HOST
 extern "C" int spartanportgpu_toggle_host_exit_menu(void) { return SpartanOverlay::ToggleHostExitMenu(); }
 extern "C" int spartanportgpu_host_exit_menu_state(void) { return SpartanOverlay::HostExitMenuState(); }
+extern "C" void spartanportgpu_host_exit_attempt_finished(int terminal) { SpartanOverlay::HostExitAttemptFinished(terminal!=0); }
 #endif
 extern "C" int spartanportgpu_overlay_captures_input(void) {
     return SpartanOverlay::CapturesInput() ? 1 : 0;

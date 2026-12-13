@@ -83,6 +83,7 @@ std::atomic<bool> menu_open{false};
 std::atomic<bool> host_owns_menu{false};
 #ifdef GOW3_EMBEDDED_HOST
 // 0 closed, 1 confirmation, 2 accepted (capture persists until teardown).
+// 0 closed, 1 confirmation, 2 irrevocable/attempt, 3 deferred (nonmodal).
 std::atomic<int> host_exit_menu{0};
 bool host_exit_drawn=false; // protected by imgui_mutex
 #endif
@@ -1016,14 +1017,22 @@ bool UseHostMenu() {
 #ifdef GOW3_EMBEDDED_HOST
 int ToggleHostExitMenu() {
     std::scoped_lock lock{imgui_mutex};
-    if (!host_owns_menu || !initialized || !overlay_context || choice_active || text_entry_active)
-        return 0;
-    if (host_exit_menu == 2) return 0;
+    if (!host_owns_menu || !initialized || !overlay_context) return 0;
+    // Host only toggles a deferred request when no stop call is in flight.
+    if (host_exit_menu == 3) { host_exit_menu=0; host_exit_drawn=false; return 1; }
+    if (choice_active || text_entry_active || host_exit_menu == 2) return 0;
     host_exit_menu = host_exit_menu == 1 ? 0 : 1;
     host_exit_drawn = false;
     return 1;
 }
 int HostExitMenuState() { return host_exit_menu.load(std::memory_order_acquire); }
+void HostExitAttemptFinished(bool terminal) {
+    // Only the coordinator publishes an attempt result. A closed overlay
+    // (e.g. application shutdown) is not opened by an unrelated request.
+    int expected=terminal ? 3 : 2;
+    host_exit_menu.compare_exchange_strong(expected,terminal ? 2 : 3,
+                                          std::memory_order_acq_rel);
+}
 #endif
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
@@ -1238,7 +1247,7 @@ bool HandleEvent(const SDL_Event& event) {
     }
     ScopedOverlayContext context(overlay_context);
 #ifdef GOW3_EMBEDDED_HOST
-    if (host_exit_menu != 0) {
+    if (host_exit_menu == 1 || host_exit_menu == 2) {
         if (host_exit_menu == 1 && (choice_active || text_entry_active)) {
             host_exit_menu=0; host_exit_drawn=false;
         } else {
@@ -1417,7 +1426,7 @@ bool Visible() {
 bool CapturesInput() {
     return menu_open || text_entry_active || choice_active
 #ifdef GOW3_EMBEDDED_HOST
-        || host_exit_menu != 0
+        || host_exit_menu == 1 || host_exit_menu == 2
 #endif
         ;
 }
@@ -1505,9 +1514,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     }
     if (host_exit_menu != 0) {
         const auto* viewport=ImGui::GetMainViewport();
+        const bool deferred=host_exit_menu==3;
         ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x*0.5f,
-                                      viewport->WorkPos.y + viewport->WorkSize.y*0.5f),
-                                ImGuiCond_Always, ImVec2(0.5f,0.5f));
+                                      viewport->WorkPos.y + viewport->WorkSize.y*(deferred ? 0.94f : 0.5f)),
+                                ImGuiCond_Always, ImVec2(0.5f,deferred ? 1.0f : 0.5f));
         ImGui::SetNextWindowSize(ImVec2(std::min(620.0f*base_scale, viewport->WorkSize.x*0.9f),0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding,18.0f*base_scale);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(24*base_scale,24*base_scale));
@@ -1521,6 +1531,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
             ImGui::Spacing();
             ImGui::TextUnformatted("A  Confirmar       B  Continuar");
             host_exit_drawn=true;
+        } else if (host_exit_menu == 3) {
+            ImGui::TextUnformatted("Saida pendente");
+            ImGui::TextWrapped("Conclua o salvamento ou a operacao em andamento.");
+            ImGui::TextUnformatted("Menu + View  Cancelar saida");
         } else {
             ImGui::TextUnformatted("Encerrando jogo...");
             ImGui::TextWrapped("Aguarde a liberacao dos recursos.");
