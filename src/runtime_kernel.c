@@ -314,6 +314,14 @@ static ABI int32_t thread_once(int32_t *once,void (ABI *routine)(void)) {
         if(runtime_guest_stop_requested()) return ERR(85);
 #endif
         if (state==0 && __atomic_compare_exchange_n(once,&state,2,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+#ifdef GOW3_EMBEDDED_HOST
+            /* If stop raced the claim, do not start another initializer.
+             * Restore the uninitialized state rather than claiming success. */
+            if (runtime_guest_stop_requested()) {
+                __atomic_store_n(once,0,__ATOMIC_RELEASE);
+                return ERR(85);
+            }
+#endif
             routine();
             __atomic_store_n(once,1,__ATOMIC_RELEASE);
             return 0;
@@ -370,12 +378,24 @@ void runtime_thread_keys_cleanup(void) {
     for (int round=0;round<4;++round) {
         int any=0;
         for (uint32_t i=1;i<KEYS;++i) {
+#ifdef GOW3_EMBEDDED_HOST
+            if (runtime_guest_stop_requested()) {
+                runtime_thread_clear_key_values_current();
+                return;
+            }
+#endif
             void *value=key_values[i];
             if (!value) continue;
             pthread_mutex_lock(&key_lock);
             KeyDestructor destructor=keys[i].used ? keys[i].destructor : NULL;
             pthread_mutex_unlock(&key_lock);
             if (!destructor) continue;
+#ifdef GOW3_EMBEDDED_HOST
+            if (runtime_guest_stop_requested()) {
+                runtime_thread_clear_key_values_current();
+                return;
+            }
+#endif
             key_values[i]=NULL; any=1;
             destructor(value);
         }

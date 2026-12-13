@@ -181,11 +181,19 @@ void runtime_finalize(void *dso) {
        Restart at the end to include handlers registered by a destructor. */
     for (;;) {
         pthread_mutex_lock(&handler_lock);
+#ifdef GOW3_EMBEDDED_HOST
+        /* No new finalizer after observing terminal stop. An already
+         * executing callback must still drain through its owning thread. */
+        if (runtime_guest_stop_requested()) { pthread_mutex_unlock(&handler_lock); return; }
+#endif
         size_t i = handler_count;
         while (i && (!handlers[i-1].active || (dso && handlers[i-1].dso != dso))) --i;
         if (!i) { pthread_mutex_unlock(&handler_lock); return; }
         ExitHandler handler = handlers[i-1]; handlers[i-1].active = 0;
         pthread_mutex_unlock(&handler_lock);
+#ifdef GOW3_EMBEDDED_HOST
+        if (runtime_guest_stop_requested()) return;
+#endif
         if (handler.with_arg) handler.callback.with_arg(handler.argument);
         else handler.callback.plain();
     }

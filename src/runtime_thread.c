@@ -428,6 +428,9 @@ static ABI int32_t attr_get(void *thread,ThreadAttr **out) {
 static ABI int32_t attr_set_stack(ThreadAttr **slot,uint64_t size) {
     ThreadAttr *a=find_attr(slot);
     if (!a || size<16384) return ERR(22);
+#ifdef GOW3_EMBEDDED_HOST
+    if (size>SIZE_MAX-STACK_MARGIN) return ERR(22);
+#endif
     a->stack=size; return 0;
 }
 static ABI int32_t attr_get_stack(ThreadAttr **slot,uint64_t *size) {
@@ -582,14 +585,35 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     pthread_mutex_unlock(&lock);
 #endif
     pthread_attr_t host;
-    pthread_attr_init(&host);
     uint64_t stack=t->attr.stack<MIN_STACK ? MIN_STACK : t->attr.stack;
+#ifdef GOW3_EMBEDDED_HOST
+    if (stack>SIZE_MAX-STACK_MARGIN) {
+        pthread_mutex_lock(&lock); --pending_guest_creates; pthread_mutex_unlock(&lock);
+        *out=NULL; free(t); return ERR(22);
+    }
+    if (pthread_attr_init(&host)) {
+        pthread_mutex_lock(&lock); --pending_guest_creates; pthread_mutex_unlock(&lock);
+        *out=NULL; free(t); return ERR(35);
+    }
+#else
+    pthread_attr_init(&host);
+#endif
     /* Stacks below 1 TiB as on PS4; guest code may pack stack addresses. */
     size_t stack_bytes=(size_t)stack+STACK_MARGIN;
 #ifdef _WIN32
     /* Windows places the stack itself (low: no high-entropy ASLR) and commits all of it:
      * guest code has no stack probes and would step over the guard page. */
+#ifdef GOW3_EMBEDDED_HOST
+    /* Never silently fall back to the host's default (possibly too small)
+     * stack when the guest's explicit request cannot be represented. */
+    if (pthread_attr_setstacksize(&host,stack_bytes)) {
+        pthread_attr_destroy(&host);
+        pthread_mutex_lock(&lock); --pending_guest_creates; pthread_mutex_unlock(&lock);
+        *out=NULL; free(t); return ERR(22);
+    }
+#else
     pthread_attr_setstacksize(&host,stack_bytes);
+#endif
 #else
     void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
     if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);

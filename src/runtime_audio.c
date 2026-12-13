@@ -65,7 +65,13 @@ static size_t buffers_out, ports_opened;
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec; }
 static void sleep_until(uint64_t deadline) {
-#ifdef _WIN32
+#ifdef GOW3_EMBEDDED_HOST
+    /* Bounded pacing while holding a port lock. Never jump across it. */
+    for (uint64_t now=now_ns(); now<deadline && !runtime_guest_stop_requested(); now=now_ns()) {
+        uint64_t remaining=deadline-now;
+        compat_sleep_ns(remaining>5000000u ? 5000000u : remaining);
+    }
+#elif defined(_WIN32)
     /* winpthreads' clock_nanosleep only takes CLOCK_REALTIME (EINVAL otherwise). */
     for (uint64_t now=now_ns(); now<deadline; now=now_ns()) compat_sleep_ns(deadline-now);
 #else
@@ -135,6 +141,9 @@ static ABI int32_t audio_init(void) {
 }
 static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_t length, uint32_t freq, uint32_t param) {
     (void)user; (void)index;
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) return ERR_NOT_INIT;
+#endif
     if (!initialized) return ERR_NOT_INIT;
     if (!length || length>2048 || (length & 0xff)) return ERR_INVALID_SIZE;
     if (freq!=48000) return ERR_INVALID_FREQ;
@@ -144,6 +153,9 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     if (!port_range(type,&first,&last)) return ERR_INVALID_TYPE;
     static const int channels[8]={1,2,8,1,2,8,8,8};
     pthread_mutex_lock(&table_lock);
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) { pthread_mutex_unlock(&table_lock); return ERR_NOT_INIT; }
+#endif
     int id=-1;
     for (int i=first;i<=last;++i) if (!ports[i].used) { id=i; break; }
     if (id<0) { pthread_mutex_unlock(&table_lock); return ERR_PORT_FULL; }
@@ -205,12 +217,20 @@ static ABI int32_t audio_close(int32_t handle) {
 }
 /* `pace`: wait for this port's next period. sceAudioOutOutputs waits once for all its ports. */
 static int32_t output_port(int32_t handle, const void *data, int pace) {
+#ifdef GOW3_EMBEDDED_HOST
+    /* A stopping session no longer accepts audio output. Keep the existing
+     * AudioOut error namespace; the coordinator still owns port destruction. */
+    if (runtime_guest_stop_requested()) return ERR_NOT_INIT;
+#endif
     int32_t error=0;
     pthread_mutex_lock(&table_lock);
     Port *p=port_of(handle,&error);
     if (p) pthread_mutex_lock(&p->lock);
     pthread_mutex_unlock(&table_lock);
     if (!p) return error;
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_guest_stop_requested()) { pthread_mutex_unlock(&p->lock); return ERR_NOT_INIT; }
+#endif
     size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
     uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
     if (data) {
@@ -253,6 +273,11 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
             }
             p->next_deadline_ns+=period;
         }
+#ifdef GOW3_EMBEDDED_HOST
+        /* Includes stop observed by sleep_until. Wait bookkeeping has
+         * already ended; leave via ordinary return with the lock released. */
+        if (runtime_guest_stop_requested()) { pthread_mutex_unlock(&p->lock); return ERR_NOT_INIT; }
+#endif
         if (p->stream) {
             /* The device drains the queue in quanta (21 ms on PipeWire), so the level
                is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
