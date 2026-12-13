@@ -428,15 +428,99 @@ static ABI int32_t ime_result(uint32_t *result) {
 }
 static ABI int32_t ime_term(void) { memset(&ime,0,sizeof(ime)); return 0; }
 
-/* ---- Trophies: accepted locally, recorded in the log ---- */
+/* ---- Trophies: optional single-set local host bridge ---- */
+#ifdef GOW3_EMBEDDED_HOST
+/* Host binds one verified trophy set, profile and callback while quiescent.
+ * Callback synchronously acknowledges copying the entire award batch.
+ * It must not reenter this runtime or retain pointers. */
+typedef int (*Gow3TrophySink)(void *, int32_t, int32_t);
+static Gow3TrophySink trophy_sink;
+static void *trophy_sink_ctx;
+static uint32_t trophy_valid[4], trophy_earned[4], trophy_required[4];
+static int32_t trophy_platinum=-1;
+static uint32_t trophy_count;
+static int32_t trophy_bound_context;
+static int trophy_bit(const uint32_t *bits,int32_t id) {
+    return id>=0 && id<128 && (bits[id/32] & (UINT32_C(1)<<(id%32)))!=0;
+}
+static void trophy_set(uint32_t *bits,int32_t id) {
+    bits[id/32] |= UINT32_C(1)<<(id%32);
+}
+static unsigned trophy_popcount(uint32_t value) {
+    unsigned n=0; while(value){value &= value-1; ++n;} return n;
+}
+int gow3_uwp_bind_trophies_v1(const uint32_t *valid,const uint32_t *earned,
+                             const uint32_t *required,int32_t platinum,
+                             Gow3TrophySink sink,void *ctx) {
+    if(!valid||!earned||!required||!sink||platinum< -1||platinum>=128) return 0;
+    uint32_t count=0,needed=0;
+    for(unsigned i=0;i<4;++i){
+        if((earned[i]&~valid[i])||(required[i]&~valid[i]))return 0;
+        count+=trophy_popcount(valid[i]);needed+=trophy_popcount(required[i]);
+    }
+    if(!count || (platinum>=0 && (!trophy_bit(valid,platinum)||trophy_bit(required,platinum)||!needed))
+        || (platinum<0&&needed)) return 0;
+    pthread_mutex_lock(&lock);
+    if(trophy_sink){pthread_mutex_unlock(&lock);return 0;}
+    memcpy(trophy_valid,valid,16);memcpy(trophy_earned,earned,16);
+    memcpy(trophy_required,required,16);
+    trophy_count=count;trophy_platinum=platinum;trophy_bound_context=0;
+    trophy_sink_ctx=ctx;trophy_sink=sink;
+    pthread_mutex_unlock(&lock);return 1;
+}
+static void trophy_clear_locked(void) {
+    trophy_sink=NULL;trophy_sink_ctx=NULL;trophy_count=0;trophy_platinum=-1;
+    trophy_bound_context=0;
+    memset(trophy_valid,0,16);memset(trophy_earned,0,16);memset(trophy_required,0,16);
+}
+#endif
 static ABI int32_t trophy_context(int32_t *ctx,int32_t user,uint32_t label,uint64_t options) {
     (void)user; (void)label; (void)options;
     if (!ctx) return TROPHY_INVALID;
+#ifdef GOW3_EMBEDDED_HOST
+    pthread_mutex_lock(&lock);
+    if(trophy_sink){
+        /* This bridge supports the base set for the one local guest user. */
+        if(user!=USER_ID||label!=0){pthread_mutex_unlock(&lock);return TROPHY_INVALID;}
+        if(!trophy_bound_context)trophy_bound_context=next_id++;
+        *ctx=trophy_bound_context;
+        pthread_mutex_unlock(&lock);return 0;
+    }
+    pthread_mutex_unlock(&lock);
+#endif
     *ctx=new_id(); return 0;
 }
 static ABI int32_t trophy_handle(int32_t *handle) { if (!handle) return TROPHY_INVALID; *handle=new_id(); return 0; }
 static ABI int32_t trophy_register(int32_t ctx,int32_t handle,uint64_t options) { (void)ctx; (void)handle; (void)options; return 0; }
 static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *platinum) {
+#ifdef GOW3_EMBEDDED_HOST
+    pthread_mutex_lock(&lock);
+    if(trophy_sink){
+        if(ctx<=0||ctx!=trophy_bound_context||handle<=0||!platinum||!trophy_bit(trophy_valid,id)){
+            pthread_mutex_unlock(&lock);return TROPHY_INVALID;
+        }
+        *platinum=-1;
+        if(trophy_bit(trophy_earned,id)){
+            pthread_mutex_unlock(&lock);return (int32_t)0x8055160C;
+        }
+        if(id==trophy_platinum){
+            pthread_mutex_unlock(&lock);return TROPHY_INVALID;
+        }
+        uint32_t next[4];memcpy(next,trophy_earned,16);trophy_set(next,id);
+        int32_t auto_id=-1;
+        if(trophy_platinum>=0&&!trophy_bit(next,trophy_platinum)){
+            int all=1;for(unsigned i=0;i<4;++i)if((next[i]&trophy_required[i])!=trophy_required[i])all=0;
+            if(all){auto_id=trophy_platinum;trophy_set(next,auto_id);}
+        }
+        /* Do not claim success or change flags unless host accepted both IDs. */
+        if(trophy_sink(trophy_sink_ctx,id,auto_id)!=1){
+            pthread_mutex_unlock(&lock);return TROPHY_INVALID;
+        }
+        memcpy(trophy_earned,next,16);*platinum=auto_id;
+        pthread_mutex_unlock(&lock);return 0;
+    }
+    pthread_mutex_unlock(&lock);
+#endif
     (void)ctx; (void)handle;
     printf("Runtime: trophy %d unlocked\n",id);
     if (platinum) *platinum=-1;
@@ -451,10 +535,19 @@ static ABI int32_t trophy_game_info(int32_t ctx,int32_t handle,void *details,voi
 static ABI int32_t trophy_info(int32_t ctx,int32_t handle,int32_t id,void *details,void *data) {
     (void)id; return trophy_game_info(ctx,handle,details,data);
 }
-/* Nothing is unlocked on this console: an empty 128-trophy flag set. */
+/* Return the bound local set's total count and earned bitset. */
 static ABI int32_t trophy_unlock_state(int32_t ctx,int32_t handle,uint32_t *flags,uint32_t *count) {
     if (!flags || !count) return TROPHY_INVALID;
     if (ctx<=0 || handle<=0) return TROPHY_INVALID;
+#ifdef GOW3_EMBEDDED_HOST
+    pthread_mutex_lock(&lock);
+    if(trophy_sink){
+        if(ctx!=trophy_bound_context){pthread_mutex_unlock(&lock);return TROPHY_INVALID;}
+        memcpy(flags,trophy_earned,16);*count=trophy_count;
+        pthread_mutex_unlock(&lock);return 0;
+    }
+    pthread_mutex_unlock(&lock);
+#endif
     memset(flags,0,16); *count=0;
     return 0;
 }
@@ -549,6 +642,7 @@ static ABI int32_t audio_in_open(void) { return AUDIO_IN_NOT_OPENED; }
  * without writing to a destroyed guest buffer or invoking guest callbacks. */
 void runtime_services_clear_quiescent(void) {
     pthread_mutex_lock(&lock);
+    trophy_clear_locked();
     login_event_pending=1;
     net_errno=0;
     for (size_t i=0;i<sizeof(dialogs)/sizeof(dialogs[0]);++i) {

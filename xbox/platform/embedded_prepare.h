@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 // Internal C ABI for an embedded host. The caller supplies UTF-8 native paths,
 // initializes COM/WinRT MTA, and serializes preparation against guest execution.
 // engine_root is the isolated LocalState/gow3 directory (its parent exists).
@@ -10,6 +11,15 @@ extern "C" {
 /* ABI is versioned independently of the standalone program. The DLL is
  * retained for the host process lifetime; never unload live engine code. */
 unsigned gow3_uwp_embedded_abi_version(void);
+/* Optional local trophy bridge. Exclusive coordinator, quiescent before boot.
+ * Four u32 words each: bit id%32 in word id/32. Required excludes platinum
+ * and DLC unless the verified set explicitly requires it. platinum=-1 disables
+ * automatic platinum. Callback receives ordinary ID and optional platinum ID
+ * (-1 otherwise); 1 means accepted as a batch. Context survives until release.
+ * Callback must not reenter the engine. No PSN communication. */
+typedef int (*Gow3TrophySink)(void *context,int32_t id,int32_t platinum);
+int gow3_uwp_bind_trophies_v1(const uint32_t *valid,const uint32_t *earned,
+    const uint32_t *required,int32_t platinum,Gow3TrophySink sink,void *context);
 /* UI thread: toggle confirmation; poll 0 closed, 1 open, 2 confirmed. */
 int gow3_uwp_toggle_host_exit_menu(void);
 int gow3_uwp_host_exit_menu_state(void);
