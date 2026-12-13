@@ -34,6 +34,7 @@ int runtime_memory_stop_toggle_watcher(void);
 int runtime_memory_reset_toggle_watcher(void);
 #ifdef GOW3_UWP
 int runtime_memory_handle_commit_fault(uintptr_t address,int access);
+/* 1 repaired, 0 not a pager fault, -1 required page failed with tracked ownership. */
 int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest_code);
 void runtime_memory_start_paging(void);
 /* Zero on successful pager join. Does not release swap/mappings. */

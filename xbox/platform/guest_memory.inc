@@ -115,11 +115,11 @@ static int uwp_commit(UwpPage *page) {
     if(page->committed) return 0;
     if(!page->placed) {
         uwp_isolate(page);
-        if(!VirtualAlloc2FromApp(NULL,(void *)page->address,PAGE,MEM_RESERVE|MEM_REPLACE_PLACEHOLDER,PAGE_NOACCESS,NULL,0)) uwp_fail("private page reservation",page->address);
+        if(!VirtualAlloc2FromApp(NULL,(void *)page->address,PAGE,MEM_RESERVE|MEM_REPLACE_PLACEHOLDER,PAGE_NOACCESS,NULL,0)) return -1;
         page->placed=1;
     }
     for(unsigned attempt=0;!VirtualAllocFromApp((void *)page->address,PAGE,MEM_COMMIT,PAGE_READWRITE);++attempt)
-        if(attempt==7 || !uwp_swap_page_out_locked(UINT64_C(16)<<20,page,1)) uwp_fail("commit-on-touch",page->address);
+        if(attempt==7 || !uwp_swap_page_out_locked(UINT64_C(16)<<20,page,1)) return -1;
     page->committed=1;
     UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
     if(physical->saved) { memcpy((void *)page->address,physical->saved,PAGE); free(physical->saved); physical->saved=NULL; ++uwp_moves; }
@@ -142,9 +142,7 @@ int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest
         int permitted=access==1 ? (wanted&PROT_WRITE) : access==8 ? (wanted&PROT_EXEC) : (wanted&(PROT_READ|PROT_WRITE|PROT_EXEC));
         if(permitted) {
             if(guest_code && (page->kind==3||page->kind==4)) {
-                if(uwp_promote(&uwp_physical[page->physical/PAGE],page->physical))
-                    uwp_fail("pinned page promotion",page->address);
-                handled=1;
+                handled=uwp_promote(&uwp_physical[page->physical/PAGE],page->physical) ? -1 : 1;
             } else handled=uwp_commit(page);
             if(!handled && (wanted&(PROT_EXEC|PROT_WRITE))==(PROT_EXEC|PROT_WRITE)) {
                 MEMORY_BASIC_INFORMATION info; DWORD old;
@@ -167,7 +165,7 @@ int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest
     return handled;
 }
 int runtime_memory_handle_commit_fault(uintptr_t address,int access) {
-    return runtime_memory_handle_commit_fault_at(address,access,0);
+    return runtime_memory_handle_commit_fault_at(address,access,0)>0;
 }
 static int uwp_detach(UwpPage *page,int preserve) {
     if(!page->mapped) return 0;
@@ -222,7 +220,7 @@ static int uwp_promote(UwpPhysical *physical,uint64_t offset) {
                 }
             }
         } else {
-            uwp_commit(owner);
+            if(uwp_commit(owner)<0) { UnmapViewOfFile(alias); CloseHandle(section); return -1; }
             if(!VirtualProtectFromApp((void *)owner->address,PAGE,PAGE_READONLY,&old)) uwp_fail("alias promotion read",owner->address);
             memcpy(alias,(void *)owner->address,PAGE);
             if(!VirtualFree((void *)owner->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) uwp_fail("alias promotion release",owner->address);
@@ -330,7 +328,7 @@ static int uwp_backing_write(uintptr_t address,const void *source,uint64_t size)
             if(!view) { result=0; break; }
             memcpy((unsigned char *)view+offset,source,n); UnmapViewOfFile(view);
         } else {
-            uwp_commit(page);
+            if(uwp_commit(page)<0) { result=0; break; }
             // Fence writes are usually eight bytes. Touch only their 4 KiB host
             // pages; changing all 16 KiB also stalls unrelated guest writers.
             for(uint64_t copied=0;copied<n;) {

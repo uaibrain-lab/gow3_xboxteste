@@ -193,9 +193,9 @@ static int uwp_swap_write_backing(uint64_t offset,uint64_t within,const void *so
 }
 static int uwp_swap_page_in(UwpPage *page) {
     UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
-    /* Fault-time inability to restore a required page still fails closed.
-     * This is not a recoverable backing-write request. */
-    if(!uwp_swap_bytes(page->physical)) uwp_fail("required swap frame unavailable",page->address);
+    /* Negative means a required page could not be restored, but all
+     * published frame/view ownership remains accurate. */
+    if(!uwp_swap_bytes(page->physical)) return -1;
     unsigned before=page->view_mask;
     for(unsigned i=0;i<4;++i) {
         if((page->view_mask&(1u<<i)) || !page->protection[i]) continue;
@@ -203,11 +203,13 @@ static int uwp_swap_page_in(UwpPage *page) {
             if(MapViewOfFile3FromApp(uwp_swap_section,GetCurrentProcess(),(void *)(page->address+i*4096),
                 (physical->frame-1)*PAGE+i*4096,4096,MEM_REPLACE_PLACEHOLDER,win_prot(page->protection[i]),NULL,0)) break;
             if(attempt==7 || !uwp_swap_page_out_locked(UINT64_C(16)*1024*1024,page,1))
-                uwp_fail("swap page-in",page->address+i*4096);
+                return -1;
         }
+        /* Account for every successful view immediately: a later failure
+         * must not hide the already installed mapping from teardown. */
+        if(!page->view_mask) { page->kind=3; ++uwp_swap_views; }
         page->view_mask|=1u<<i;
     }
-    if(!before && page->view_mask) { page->kind=3; ++uwp_swap_views; }
     return before!=page->view_mask;
 }
 static int uwp_swap_protect(UwpPage *page,unsigned index,int prot) {
@@ -220,13 +222,17 @@ static int uwp_swap_protect(UwpPage *page,unsigned index,int prot) {
             // subpage with the new permission; its frame bytes are already complete.
             if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)address,MEM_PRESERVE_PLACEHOLDER)) return 0;
             page->view_mask&=~bit;
+            if(!page->view_mask) { page->kind=4; --uwp_swap_views; }
             if(prot) {
                 if(!MapViewOfFile3FromApp(uwp_swap_section,GetCurrentProcess(),(void *)address,
-                    (uwp_physical[page->physical/PAGE].frame-1)*PAGE+index*4096,4096,MEM_REPLACE_PLACEHOLDER,win_prot(prot),NULL,0))
-                    uwp_fail("swap protection remap",address);
+                    (uwp_physical[page->physical/PAGE].frame-1)*PAGE+index*4096,4096,MEM_REPLACE_PLACEHOLDER,win_prot(prot),NULL,0)) {
+                    /* Keep the original logical protection and resident
+                     * frame. A later access can remap the missing view. */
+                    return 0;
+                }
+                if(!page->view_mask) { page->kind=3; ++uwp_swap_views; }
                 page->view_mask|=bit;
             }
-            if(!page->view_mask) { page->kind=4; --uwp_swap_views; }
         }
     }
     page->protection[index]=prot;
