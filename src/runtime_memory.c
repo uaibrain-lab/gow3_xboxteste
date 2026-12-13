@@ -423,9 +423,10 @@ static int overlaps(uintptr_t start, uintptr_t end, int ignore_reserved) {
 }
 /* First-fit search in the PS4 user range, starting from the hint. */
 static uintptr_t find_free(uintptr_t hint, uint64_t size, uint64_t alignment) {
+    if(hint>=USER_MAX || !size || size>USER_MAX-USER_MIN) return 0;
     uintptr_t at=align_up(hint<USER_MIN ? USER_MIN : hint, alignment);
 #ifdef GOW3_UWP
-    while (size<=USER_MAX-at) {
+    while (at>=USER_MIN && at<USER_MAX && size<=USER_MAX-at) {
         size_t i=vma_index(at);
         if (i<vma_count && vmas[i].start<at+size) { at=align_up(vmas[i].end,alignment); continue; }
         uintptr_t available=uwp_available(at,size);
@@ -434,7 +435,7 @@ static uintptr_t find_free(uintptr_t hint, uint64_t size, uint64_t alignment) {
         return at;
     }
 #else
-    for (size_t i=vma_index(at); at+size<=USER_MAX; ++i) {
+    for (size_t i=vma_index(at); at>=USER_MIN && at<USER_MAX && size<=USER_MAX-at; ++i) {
         if (i==vma_count || vmas[i].start>=at+size) return at;
         at=align_up(vmas[i].end,alignment);
     }
@@ -460,7 +461,8 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
     #endif
     uintptr_t address=(uintptr_t)*inout;
     if (flags & MAP_FIXED_FLAG) {
-        if (!address || address%PAGE) return INVALID;
+        if (address<USER_MIN || address>=USER_MAX || address%PAGE ||
+            !size || size>USER_MAX-address) return INVALID;
         if ((flags & MAP_NO_OVERWRITE) && overlaps(address,address+size,1)) return NO_MEMORY;
     } else {
         address=find_free(address,size,alignment);
@@ -484,6 +486,7 @@ static int block_type(uint64_t phys) {
     return -1;
 }
 static int direct_range_allocated(uint64_t phys, uint64_t size) {
+    if(phys>=POOL_SIZE || !size || size>POOL_SIZE-phys) return 0;
     for (uint64_t at=phys; at<phys+size;) {
         int found=0;
         for (int i=0;i<LIMIT;++i) if (blocks[i].used && at>=blocks[i].start && at-blocks[i].start<blocks[i].size) {
@@ -584,6 +587,15 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     if(runtime_stop_exec_revoked()) { write_unlock(); return INVALID; }
     #endif
     if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
+    /* Releasing the middle of a physical block requires an additional
+     * record. Reject before touching mappings if no slot is available. */
+    size_t splits=0, free_slots=0;
+    for(int i=0;i<LIMIT;++i) {
+        const Block *b=&blocks[i];
+        if(!b->used) { ++free_slots; continue; }
+        if(b->start<start && start+size<b->start+b->size) ++splits;
+    }
+    if(splits>free_slots) { write_unlock(); return NO_SPACE; }
     /* Mappings of released physical pages disappear with them. */
     for (size_t i=0; i<vma_count;) {
         Vma v=vmas[i];
