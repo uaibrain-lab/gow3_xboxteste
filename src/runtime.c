@@ -138,19 +138,39 @@ static ABI void guest_set_heap_api(void **api) {
     puts("Runtime: application heap API registered");
 }
 void **runtime_application_heap_api(void) { return application_heap_api; }
-void runtime_set_module_tls(uint64_t module, const void *data, uint64_t filesz, uint64_t memsz) {
-    if (module<2 || module>=TLS_MODULES) { fputs("STOP: unsupported TLS module id\n",stderr); exit(21); }
+int runtime_set_module_tls_checked(uint64_t module, const void *data, uint64_t filesz, uint64_t memsz) {
+    if (module<2 || module>=TLS_MODULES || filesz>memsz || memsz>SIZE_MAX ||
+        (!data && filesz)) {
+        fputs("STOP: invalid TLS module layout\n",stderr); return 0;
+    }
     tls_modules[module].data=data; tls_modules[module].filesz=filesz; tls_modules[module].memsz=memsz;
+    return 1;
+}
+void runtime_set_module_tls(uint64_t module, const void *data, uint64_t filesz, uint64_t memsz) {
+    if(!runtime_set_module_tls_checked(module,data,filesz,memsz)) exit(21);
 }
 void runtime_set_libc_tls(const void *data, uint64_t filesz, uint64_t memsz) { runtime_set_module_tls(2,data,filesz,memsz); }
 static ABI void *guest_tls_get_addr(const uint64_t *index) {
     if (!index || index[0]<2 || index[0]>=TLS_MODULES || !tls_modules[index[0]].data || index[1]>=tls_modules[index[0]].memsz) {
-        fputs("STOP: unsupported TLS module/offset\n",stderr); exit(21);
+        fputs("STOP: unsupported TLS module/offset\n",stderr);
+#ifdef GOW3_EMBEDDED_HOST
+        /* Direct guest import, no host lock or live native allocation. */
+        runtime_guest_process_exit(21);
+#else
+        exit(21);
+#endif
     }
     unsigned char **block=&tls_blocks[index[0]];
     if (!*block) {
         *block=calloc(1,tls_modules[index[0]].memsz);
-        if (!*block) { fputs("Cannot allocate module TLS\n",stderr); exit(1); }
+        if (!*block) {
+            fputs("Cannot allocate module TLS\n",stderr);
+#ifdef GOW3_EMBEDDED_HOST
+            runtime_guest_process_exit(21);
+#else
+            exit(1);
+#endif
+        }
         memcpy(*block,tls_modules[index[0]].data,tls_modules[index[0]].filesz);
     }
     return *block+index[1];

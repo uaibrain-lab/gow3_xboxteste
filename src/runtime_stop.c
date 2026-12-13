@@ -64,7 +64,7 @@ int runtime_stop_note_dynamic_exec(void) {
 static int trap_phase;
 static int append_range(void *base,size_t size,int dynamic) {
     uintptr_t begin=(uintptr_t)base;
-    if(!size || size>UINTPTR_MAX-begin) return 0;
+    if(!size || size>UINTPTR_MAX-begin || (begin&4095) || (size&4095)) return 0;
     if(range_count==range_capacity) {
         size_t cap=range_capacity ? range_capacity*2 : 32;
         if(cap<range_capacity || cap>SIZE_MAX/sizeof(*ranges)) return 0;
@@ -76,7 +76,10 @@ static int append_range(void *base,size_t size,int dynamic) {
     return 1;
 }
 int runtime_stop_register_exec(void *base,size_t size) {
-    return !code_ready && append_range(base,size,0);
+    AcquireSRWLockExclusive(&code_lock);
+    int ok=!code_ready && append_range(base,size,0);
+    ReleaseSRWLockExclusive(&code_lock);
+    return ok;
 }
 #ifndef GOW3_NX_STANDALONE_TEST
 static int append_dynamic(void *base,size_t size) { return append_range(base,size,1); }
@@ -151,7 +154,10 @@ int runtime_stop_request_terminal(void) {
         for(size_t i=0;i<range_count;++i) {
             if(!revoke_execute(ranges[i])) {
                 fprintf(stderr,"GoW3 NX stop: range %zu failed (%lu)\n",i,GetLastError());
-                ok=0; break;
+                // One failed range must not leave all subsequent guest
+                // loops running. Retry the complete immutable inventory on
+                // the next request; keep the session irrevocably terminal.
+                ok=0;
             }
         }
         /* No rollback after threads may have left. Retry remaining ranges. */

@@ -168,7 +168,13 @@ static void protect(void *p, size_t size, unsigned flags) {
 #endif
 }
 static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argument) {
-    if (id >= import_count) fail("bad import trap index");
+    if (id >= import_count) {
+#ifdef GOW3_EMBEDDED_HOST
+        runtime_guest_process_exit(20);
+#else
+        fail("bad import trap index");
+#endif
+    }
     printf("STOP: first unsupported PS4 import: %s (index %u)\n", names[id], id);
     printf("API: %s\n", runtime_import_name(names[id]));
     printf("Caller return offset: 0x%" PRIxPTR "; first argument: 0x%" PRIxPTR "\n",
@@ -1410,8 +1416,15 @@ int main(int argc, char **argv) {
             for (uint64_t i=0;i<ns;++i)
                 if ((segments[i].flags&1) && modules[m].init>=segments[i].address && modules[m].init-segments[i].address<segments[i].size) init_executable=1;
             if (!init_executable) fail("module init is not executable");
-            if (modules[m].tls_module)
+            if (modules[m].tls_module) {
+#ifdef GOW3_EMBEDDED_HOST
+                if(!runtime_set_module_tls_checked(modules[m].tls_module,
+                        image+modules[m].tls_address,modules[m].tls_filesz,modules[m].tls_memsz))
+                    return 21;
+#else
                 runtime_set_module_tls(modules[m].tls_module,image+modules[m].tls_address,modules[m].tls_filesz,modules[m].tls_memsz);
+#endif
+            }
         }
         runtime_set_main_tls(image+main_tls[0],main_tls[1],main_tls[2],main_tls[3]);
 #ifdef GOW3_EMBEDDED_HOST
