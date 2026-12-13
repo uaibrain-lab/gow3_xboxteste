@@ -365,6 +365,7 @@ static int game_path(const char *p) {
 }
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open_impl(const char *guest,int flags,int mode) {
+    if((flags&3)==3) return -EINVAL;
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
     int e=translate_access(guest,path,sizeof(path),(flags & (3|0x8|0x200|0x400|0x800))!=0);
@@ -852,10 +853,12 @@ static int64_t do_rename(const char *from,const char *to) {
     return r;
 }
 static int64_t do_ftruncate_impl(int fd,int64_t length) {
+    if(length<0) return -EINVAL;
     int h=host_fd(fd);
     if (h<0) return -EBADF;
 #ifdef _WIN32
-    return _chsize_s(h,length) ? -errno : 0;
+    int e=_chsize_s(h,length);
+    return e ? -e : 0;
 #else
     return ftruncate(h,length) ? -errno : 0;
 #endif
@@ -872,6 +875,7 @@ static int64_t fd_ftruncate_serialized(int fd,int64_t length) {
     return r;
 }
 static int64_t do_truncate_impl(const char *guest,int64_t length) {
+    if(length<0) return -EINVAL;
     if (game_path(guest)) return -EROFS;
     char path[1024];
     int e=translate_access(guest,path,sizeof(path),1);
@@ -879,9 +883,16 @@ static int64_t do_truncate_impl(const char *guest,int64_t length) {
 #ifdef _WIN32
     int h=open(path,O_RDWR|O_BINARY);
     if (h<0) return -errno;
-    int r=_chsize_s(h,length) ? -errno : 0;
-    close(h);
-    return r;
+    int e=_chsize_s(h,length);
+#ifdef GOW3_UWP
+    /* This operation has no persistent descriptor to flush at teardown. */
+    if(!e && fsync(h)) e=errno ? errno : EIO;
+#endif
+    if(close(h) && !e) e=errno ? errno : EIO;
+#ifdef GOW3_UWP
+    if(e) { pthread_mutex_lock(&lock); durable_close_failed=1; pthread_mutex_unlock(&lock); }
+#endif
+    return e ? -e : 0;
 #else
     return truncate(path,length) ? -errno : 0;
 #endif
@@ -902,7 +913,20 @@ static int64_t do_truncate(const char *guest,int64_t length) {
 #endif
     return r;
 }
-static int64_t fd_fsync_serialized(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+static int64_t fd_fsync_serialized(int fd) {
+    int h=host_fd(fd);
+    if(h<0) return -EBADF;
+    if(!fsync(h)) return 0;
+    const int e=errno ? errno : EIO;
+#ifdef GOW3_UWP
+    if(fd>=3 && files[fd].writable) {
+        pthread_mutex_lock(&lock);
+        durable_close_failed=1;
+        pthread_mutex_unlock(&lock);
+    }
+#endif
+    return -e;
+}
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));
