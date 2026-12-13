@@ -249,12 +249,18 @@ static void publish(GuestThread *t) {
  * (the main thread, test threads) get a record on first use. */
 GuestThread *runtime_thread_current(void) {
     if (current) return current;
+#ifdef GOW3_EMBEDDED_HOST
+    /* Embedded callers must explicitly attach through checked admission.
+     * A query must not allocate TLS or publish a new record during drain. */
+    return NULL;
+#else
     GuestThread *t=new_thread();
     if (!t) { fputs("Cannot allocate guest thread\n",stderr); exit(1); }
     t->host=pthread_self(); t->host_owned=1;
     snprintf(t->name,sizeof(t->name),"host");
     attach(t); publish(t);
     return t;
+#endif
 }
 /* Host threads that call guest code (HLE decoders invoking guest callbacks) need
  * a TCB/TLS like guest threads; the record lives until process exit. */
@@ -292,13 +298,23 @@ int runtime_thread_attach_host_checked(const char *name) {
 }
 #endif
 void runtime_thread_attach_host(const char *name) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!runtime_thread_attach_host_checked(name))
+        fputs("Runtime: unchecked host attachment rejected\n",stderr);
+#else
     GuestThread *t=runtime_thread_current();
     snprintf(t->name,sizeof(t->name),"%s",name ? name : "host");
+#endif
 }
 void runtime_thread_attach_main(void) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!runtime_thread_attach_main_checked())
+        fputs("Runtime: unchecked main attachment rejected\n",stderr);
+#else
     GuestThread *t=runtime_thread_current();
     snprintf(t->name,sizeof(t->name),"main");
     set_host_name(t->name);
+#endif
 }
 #ifdef GOW3_UWP
 /* Only dedicated loader worker, before native module initialization. */
