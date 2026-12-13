@@ -16,6 +16,10 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <fcntl.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #ifndef _WIN32
 #include <ftw.h>
 #endif
@@ -91,6 +95,38 @@ static int finish_write(FILE *f,int ok) {
     return ok;
 }
 
+/* A metadata update is a whole-file replacement. Never truncate the
+ * previous valid file before the replacement is written and flushed.
+ * The caller owns the save service lock and transaction admission. */
+static int replace_save_file(const char *path,const void *data,size_t size) {
+#ifdef GOW3_EMBEDDED_HOST
+    static unsigned serial;
+    char temp[800];
+    int fd=-1;
+    for(unsigned attempt=0;attempt<32;++attempt) {
+        unsigned id=__atomic_add_fetch(&serial,1,__ATOMIC_RELAXED);
+        int n=snprintf(temp,sizeof(temp),"%s.arara-tmp-%lu-%u",path,
+                       (unsigned long)GetCurrentProcessId(),id);
+        if(n<0 || (size_t)n>=sizeof(temp)) return 0;
+        fd=open(temp,O_WRONLY|O_CREAT|O_EXCL|O_BINARY,0600);
+        if(fd>=0) break;
+        if(errno!=EEXIST) return 0;
+    }
+    if(fd<0) return 0;
+    FILE *f=fdopen(fd,"wb");
+    if(!f) { close(fd); remove(temp); return 0; }
+    if(!finish_write(f,fwrite(data,1,size,f)==size)) { remove(temp); return 0; }
+    if(!MoveFileExA(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+        remove(temp);
+        return 0;
+    }
+    return 1;
+#else
+    FILE *f=fopen(path,"wb");
+    return finish_write(f,f&&fwrite(data,1,size,f)==size);
+#endif
+}
+
 void runtime_savedata_configure(const char *title) {
     if (title && *title) snprintf(title_id,sizeof(title_id),"%s",title);
 }
@@ -112,9 +148,8 @@ static int valid_name(const char *name, size_t max) {
 }
 static int write_param(const char *meta, const Param *p) {
     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
-    FILE *f=fopen(path,"wb");
     Param copy=*p; copy.mtime=time(NULL);
-    return finish_write(f,f&&fwrite(&copy,sizeof(copy),1,f)==1);
+    return replace_save_file(path,&copy,sizeof(copy));
 }
 static int read_param(const char *meta, Param *p) {
     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
@@ -279,9 +314,6 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const 
 #ifdef GOW3_EMBEDDED_HOST
     if(slots[slot].read_only) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
 #endif
-#ifdef GOW3_EMBEDDED_HOST
-    if(runtime_file_mark_save_dirty(point->data)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
-#endif
     Param p; read_param(slots[slot].meta,&p);
     switch (type) {
     case 0: if (size<sizeof(Param)) goto bad; memcpy(&p,buffer,sizeof(p)); break;     /* ALL */
@@ -291,6 +323,9 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const 
     case 4: if (size<4) goto bad; memcpy(&p.user_param,buffer,4); break;
     default: goto bad;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_file_mark_save_dirty(point->data)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
+#endif
     int ok=write_param(slots[slot].meta,&p);
     pthread_mutex_unlock(&lock);
     return ok ? 0 : ERR_INTERNAL;
@@ -312,8 +347,7 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
         if(runtime_file_mark_save_dirty(point->data)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
 #endif
         char path[700]; snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
-        FILE *f=fopen(path,"wb");
-        r=finish_write(f,f&&fwrite(icon->buffer,1,icon->data_size,f)==icon->data_size) ? 0 : ERR_INTERNAL;
+        r=replace_save_file(path,icon->buffer,(size_t)icon->data_size) ? 0 : ERR_INTERNAL;
     }
     pthread_mutex_unlock(&lock);
     return r;
@@ -397,7 +431,7 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
 /* SaveDataMemory: one fixed-size blob per user/title. */
 static int32_t memory_setup_impl(int32_t user, uint64_t size, const Param *param) {
     if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!size) return ERR_PARAMETER;
+    if (!size || size>INT64_MAX || user<0) return ERR_PARAMETER;
     char base[600], dir[640];
     root(user,NULL,base,sizeof(base));
     snprintf(dir,sizeof(dir),"%s.memory",base);
@@ -405,11 +439,27 @@ static int32_t memory_setup_impl(int32_t user, uint64_t size, const Param *param
     pthread_mutex_lock(&lock);
     snprintf(memory_path,sizeof(memory_path),"%s/memory.dat",dir);
     FILE *f=fopen(memory_path,"r+b");
+#ifdef GOW3_EMBEDDED_HOST
+    /* Do not truncate an existing file on a sharing/permission failure.
+     * Exclusive creation is legal only if the file does not exist. */
+    if(!f && errno==ENOENT) {
+        int fd=open(memory_path,O_RDWR|O_CREAT|O_EXCL|O_BINARY,0600);
+        if(fd>=0) { f=fdopen(fd,"r+b"); if(!f) close(fd); }
+    }
+#else
     if (!f) f=fopen(memory_path,"w+b");
+#endif
     int32_t r=ERR_INTERNAL;
     if (f) {
-        fseek(f,0,SEEK_END);
-        if ((uint64_t)ftell(f)<size && ftruncate(fileno(f),(off_t)size)) goto done;
+#ifdef _WIN32
+        if(_fseeki64(f,0,SEEK_END)) goto done;
+        int64_t length=_ftelli64(f);
+        if(length<0 || ((uint64_t)length<size && _chsize_s(fileno(f),size))) goto done;
+#else
+        if(fseeko(f,0,SEEK_END)) goto done;
+        off_t length=ftello(f);
+        if(length<0 || ((uint64_t)length<size && ftruncate(fileno(f),(off_t)size))) goto done;
+#endif
         r=0;
     done:
         if (!finish_write(f,!r)) r=ERR_INTERNAL;
@@ -442,9 +492,13 @@ static int32_t memory_io_impl(void *buffer, uint64_t size, int64_t offset, int w
     pthread_mutex_lock(&lock);
     if (!memory_size) { pthread_mutex_unlock(&lock); return ERR_MEMORY_NOT_READY; }
     if ((uint64_t)offset>memory_size || size>memory_size-(uint64_t)offset) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
-    FILE *f=fopen(memory_path,"r+b");
+    FILE *f=fopen(memory_path,write ? "r+b" : "rb");
     int32_t r=ERR_INTERNAL;
-    if (f && !fseek(f,offset,SEEK_SET) &&
+#ifdef _WIN32
+    if (f && !_fseeki64(f,offset,SEEK_SET) &&
+#else
+    if (f && !fseeko(f,(off_t)offset,SEEK_SET) &&
+#endif
         (write ? fwrite(buffer,1,size,f) : fread(buffer,1,size,f))==size) r=0;
     if (write) { if (!finish_write(f,!r)) r=ERR_INTERNAL; }
     else if (f && fclose(f)) r=ERR_INTERNAL;
