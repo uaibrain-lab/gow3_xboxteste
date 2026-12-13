@@ -7,34 +7,48 @@
 #ifdef GOW3_EMBEDDED_HOST
 static int guest_stop_requested;
 static _Thread_local Gow3GuestBoundary *callback_boundary;
-void runtime_guest_callback_push(Gow3GuestBoundary *boundary) {
+int runtime_guest_callback_push(Gow3GuestBoundary *boundary) {
+    /* A host callback must run with its guest thread record/TLS installed.
+     * Do not lazily attach after stop or expose an uninitialized jump buffer. */
+    if(!boundary || !runtime_thread_self() || runtime_guest_stop_requested()) return 0;
     boundary->previous=callback_boundary;
+    boundary->armed=0;
     callback_boundary=boundary;
+    return 1;
+}
+int runtime_guest_callback_arm(Gow3GuestBoundary *boundary) {
+    if(callback_boundary!=boundary || runtime_guest_stop_requested()) return 0;
+    boundary->armed=1;
+    return 1;
 }
 void runtime_guest_callback_pop(Gow3GuestBoundary *boundary) {
     if (callback_boundary!=boundary) abort();
+    boundary->armed=0;
     callback_boundary=boundary->previous;
 }
 unsigned long long *runtime_guest_callback_target(void) {
-    return callback_boundary ? callback_boundary->jump : NULL;
+    return callback_boundary && callback_boundary->armed ? callback_boundary->jump : NULL;
 }
 void runtime_guest_callback_exit(void) {
-    if (callback_boundary) spartanport_longjmp(callback_boundary->jump,1);
+    unsigned long long *target=runtime_guest_callback_target();
+    if(target) spartanport_longjmp(target,1);
 }
 int runtime_guest_call_void0(GuestCallback fn) {
-    if (runtime_guest_stop_requested()) return 0;
+    if (!fn || runtime_guest_stop_requested()) return 0;
     Gow3GuestBoundary b;
-    runtime_guest_callback_push(&b);
+    if(!runtime_guest_callback_push(&b)) return 0;
     if (spartanport_setjmp(b.jump)) { runtime_guest_callback_pop(&b); return 0; }
+    if(!runtime_guest_callback_arm(&b)) { runtime_guest_callback_pop(&b); return 0; }
     fn();
     runtime_guest_callback_pop(&b);
     return 1;
 }
 int runtime_guest_call_void1(void (ABI *fn)(void *),void *arg) {
-    if (runtime_guest_stop_requested()) return 0;
+    if (!fn || runtime_guest_stop_requested()) return 0;
     Gow3GuestBoundary b;
-    runtime_guest_callback_push(&b);
+    if(!runtime_guest_callback_push(&b)) return 0;
     if (spartanport_setjmp(b.jump)) { runtime_guest_callback_pop(&b); return 0; }
+    if(!runtime_guest_callback_arm(&b)) { runtime_guest_callback_pop(&b); return 0; }
     fn(arg);
     runtime_guest_callback_pop(&b);
     return 1;

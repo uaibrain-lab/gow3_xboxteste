@@ -10,9 +10,11 @@ extern "C" {
 typedef struct Gow3GuestBoundary {
     unsigned long long jump[32];
     struct Gow3GuestBoundary *previous;
+    int armed;
 } Gow3GuestBoundary;
 __attribute__((returns_twice)) int spartanport_setjmp(unsigned long long buffer[32]);
-void runtime_guest_callback_push(Gow3GuestBoundary *boundary);
+int runtime_guest_callback_push(Gow3GuestBoundary *boundary);
+int runtime_guest_callback_arm(Gow3GuestBoundary *boundary);
 void runtime_guest_callback_pop(Gow3GuestBoundary *boundary);
 unsigned long long *runtime_guest_callback_target(void);
 /* Explicit process/thread exit from a nested callback. Returns only if none. */
@@ -29,10 +31,14 @@ __attribute__((noinline)) bool Call(Result& result,Fn fn,Args... args) {
     static_assert(std::is_trivially_copyable_v<Result> &&
                   std::is_trivially_copyable_v<Fn> &&
                   (std::is_trivially_copyable_v<Args> && ...));
-    if(runtime_guest_stop_requested()) return false;
+    if(!fn || runtime_guest_stop_requested()) return false;
     Gow3GuestBoundary boundary;
-    runtime_guest_callback_push(&boundary);
+    if(!runtime_guest_callback_push(&boundary)) return false;
     if(spartanport_setjmp(boundary.jump)) {
+        runtime_guest_callback_pop(&boundary);
+        return false;
+    }
+    if(!runtime_guest_callback_arm(&boundary)) {
         runtime_guest_callback_pop(&boundary);
         return false;
     }
@@ -44,10 +50,14 @@ template<class Fn,class... Args>
 __attribute__((noinline)) bool CallVoid(Fn fn,Args... args) {
     static_assert(std::is_trivially_copyable_v<Fn> &&
                   (std::is_trivially_copyable_v<Args> && ...));
-    if(runtime_guest_stop_requested()) return false;
+    if(!fn || runtime_guest_stop_requested()) return false;
     Gow3GuestBoundary boundary;
-    runtime_guest_callback_push(&boundary);
+    if(!runtime_guest_callback_push(&boundary)) return false;
     if(spartanport_setjmp(boundary.jump)) {
+        runtime_guest_callback_pop(&boundary);
+        return false;
+    }
+    if(!runtime_guest_callback_arm(&boundary)) {
         runtime_guest_callback_pop(&boundary);
         return false;
     }
