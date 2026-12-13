@@ -66,7 +66,7 @@ _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name sear
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
 static char title_id[16]="UNKNOWN";
-static struct { int used, stop_mutation; char host[700], meta[700]; } slots[SLOTS];
+static struct { int used, stop_mutation, read_only; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
@@ -182,7 +182,8 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     }
     slots[slot].used=1;
 #ifdef GOW3_EMBEDDED_HOST
-    slots[slot].stop_mutation=1;
+    slots[slot].read_only=(mode & MODE_RDONLY)!=0;
+    slots[slot].stop_mutation=!slots[slot].read_only;
 #endif
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
@@ -191,7 +192,11 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     snprintf(point,sizeof(point),"/savedata%d",slot&15);
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
+#ifdef GOW3_EMBEDDED_HOST
+    if (runtime_file_mount_access(result->point.data,host,slots[slot].read_only)) {
+#else
     if (runtime_file_mount(result->point.data,host)) {
+#endif
         slots[slot].used=0;
         memset(result,0,sizeof(*result));
         pthread_mutex_unlock(&lock);
@@ -205,13 +210,14 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
 }
 static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
 #ifdef GOW3_EMBEDDED_HOST
-    /* All mounts are conservatively transactions, including metadata
-     * writes through nominal read-only mounts. */
+    /* Creating a mount is itself a mutation. Only writable mounts retain
+     * the transaction lease after a successful mount; read-only mounts
+     * enforce their access mode in the file and metadata APIs. */
     if(!runtime_stop_begin_mutation()) return ERR_INTERNAL;
 #endif
     int32_t r=mount_impl(user,title,dir,mode,result);
 #ifdef GOW3_EMBEDDED_HOST
-    if(r) runtime_stop_end_mutation();
+    if(r || (mode & MODE_RDONLY)) runtime_stop_end_mutation();
 #endif
     return r;
 }
@@ -249,6 +255,9 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const 
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_NOT_MOUNTED; }
+#ifdef GOW3_EMBEDDED_HOST
+    if(slots[slot].read_only) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
+#endif
     Param p; read_param(slots[slot].meta,&p);
     switch (type) {
     case 0: if (size<sizeof(Param)) goto bad; memcpy(&p,buffer,sizeof(p)); break;     /* ALL */
@@ -271,6 +280,9 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
     int32_t r=ERR_NOT_MOUNTED;
+#ifdef GOW3_EMBEDDED_HOST
+    if(slot>=0 && slots[slot].read_only) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
+#endif
     if (slot>=0) {
         char path[700]; snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
         FILE *f=fopen(path,"wb");

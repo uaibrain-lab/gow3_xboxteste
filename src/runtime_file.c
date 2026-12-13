@@ -50,7 +50,7 @@ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 typedef struct { int used, host, writable, stop_mutation; Listing *dir; size_t position; char path[512]; } File;
-typedef struct { char guest[64]; char host[512]; } Mount;
+typedef struct { char guest[64]; char host[512]; int read_only; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
@@ -107,18 +107,23 @@ void runtime_file_profile_report(void) {
 #undef IO_TAKE
 }
 
-int runtime_file_mount(const char *guest,const char *host) {
+int runtime_file_mount_access(const char *guest,const char *host,int read_only) {
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
         snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);
+        mounts[i].read_only=read_only;
         pthread_mutex_unlock(&lock); return 0;
     }
     if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
     snprintf(mounts[mount_count].guest,64,"%s",guest);
     snprintf(mounts[mount_count].host,512,"%s",host);
+    mounts[mount_count].read_only=read_only;
     ++mount_count;
     pthread_mutex_unlock(&lock);
     return 0;
+}
+int runtime_file_mount(const char *guest,const char *host) {
+    return runtime_file_mount_access(guest,host,0);
 }
 void runtime_file_unmount(const char *guest) {
     pthread_mutex_lock(&lock);
@@ -144,7 +149,7 @@ void runtime_file_configure(const char *app0,const char *user) {
     }
 }
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
-static int translate(const char *guest,char *out,size_t size) {
+static int translate_access(const char *guest,char *out,size_t size,int mutation) {
     if (!guest || !*guest) return ENOENT;
     char buffer[1024];
     if (guest[0]!='/') snprintf(buffer,sizeof(buffer),"/app0/%s",guest);
@@ -159,11 +164,13 @@ static int translate(const char *guest,char *out,size_t size) {
     }
     int result=0;
     if (!m) result=ENOENT;
+    else if(mutation && m->read_only) result=EROFS;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
     pthread_mutex_unlock(&lock);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     return result;
 }
+static int translate(const char *guest,char *out,size_t size) { return translate_access(guest,out,size,0); }
 static int host_flags(int flags) {
     int r;
     switch (flags&3) { case 0: r=O_RDONLY; break; case 1: r=O_WRONLY; break; default: r=O_RDWR; }
@@ -254,7 +261,7 @@ static int game_path(const char *p) {
 static int64_t do_open_impl(const char *guest,int flags,int mode) {
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
+    int e=translate_access(guest,path,sizeof(path),(flags & (3|0x8|0x200|0x400|0x800))!=0);
     if (e) return -e;
 #ifdef _WIN32
     /* Windows cannot open a directory as a CRT descriptor: directories are listings only. */
@@ -675,7 +682,7 @@ static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
 static int64_t path_op_impl(const char *guest,int op,int mode) {
     if (game_path(guest)) return -EROFS;
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
+    int e=translate_access(guest,path,sizeof(path),1);
     if (e) return -e;
     int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
     return r ? -errno : 0;
@@ -693,8 +700,8 @@ static int64_t path_op(const char *guest,int op,int mode) {
 static int64_t do_rename_impl(const char *from,const char *to) {
     if (game_path(from) || game_path(to)) return -EROFS;
     char a[1024],b[1024];
-    int e=translate(from,a,sizeof(a));
-    if (!e) e=translate(to,b,sizeof(b));
+    int e=translate_access(from,a,sizeof(a),1);
+    if (!e) e=translate_access(to,b,sizeof(b),1);
     if (e) return -e;
 #ifdef _WIN32
     /* POSIX rename replaces an existing target; the CRT's fails. */
@@ -736,7 +743,7 @@ static int64_t do_ftruncate(int fd,int64_t length) {
 static int64_t do_truncate_impl(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
+    int e=translate_access(guest,path,sizeof(path),1);
     if (e) return -e;
 #ifdef _WIN32
     int h=open(path,O_RDWR|O_BINARY);
