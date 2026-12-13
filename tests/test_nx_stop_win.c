@@ -93,7 +93,15 @@ int main(void) {
         fputs("NX stop test failed\n",stderr);
         return 1;
     }
+    /* An executable mapping outside the loader registry must not be
+     * silently treated as covered by the NX mechanism. */
+    InterlockedExchange(&stopped,0);
+    if(!runtime_stop_note_dynamic_exec() || runtime_stop_request_terminal() ||
+       runtime_guest_stop_requested() || !runtime_stop_reset_quiescent()) {
+        fputs("NX stop: unknown executable mapping admission failed\n",stderr);
+        return 1;
+    }
     DeleteCriticalSection(&host_lock);
-    puts("NX stop: spin exit, host lock, mutation gate and second session passed");
+    puts("NX stop: spin exit, host lock, mutation gate, second session, unknown-code gate passed");
     return 0;
 }

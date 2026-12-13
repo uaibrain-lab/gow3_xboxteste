@@ -133,15 +133,19 @@ int runtime_stop_handle_execute_fault(void *exception_info) {
        rec->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters<2 ||
        rec->ExceptionInformation[0]!=8) return 0;
     uintptr_t pc=(uintptr_t)info->ContextRecord->Rip;
-    if(pc!=(uintptr_t)rec->ExceptionInformation[1]) return 0;
-    int own=0;
+    uintptr_t fetch=(uintptr_t)rec->ExceptionInformation[1];
+    /* An x64 instruction may cross a page boundary. Check both its start
+     * and the reported fetch address rather than requiring equality. */
+    if(fetch<pc || fetch-pc>=15) return 0;
+    int own_pc=0,own_fetch=0;
     for(size_t i=0;i<range_count;++i) {
-        if(pc>=ranges[i].begin && pc<ranges[i].end) { own=1; break; }
+        if(pc>=ranges[i].begin && pc<ranges[i].end) own_pc=1;
+        if(fetch>=ranges[i].begin && fetch<ranges[i].end) own_fetch=1;
     }
-    if(!own) return 0;
+    if(!own_pc || !own_fetch) return 0;
     /* An unrelated execute fault on a still-executable page is not a stop. */
     MEMORY_BASIC_INFORMATION page;
-    if(!VirtualQuery((void*)pc,&page,sizeof(page)) || page.State!=MEM_COMMIT) return -1;
+    if(!VirtualQuery((void*)fetch,&page,sizeof(page)) || page.State!=MEM_COMMIT) return -1;
     DWORD access=page.Protect&0xff;
     if(access!=PAGE_READONLY && access!=PAGE_READWRITE && access!=PAGE_WRITECOPY) return -1;
     if(runtime_fault_recover) return -1;
