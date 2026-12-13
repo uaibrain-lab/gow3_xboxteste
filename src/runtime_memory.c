@@ -1007,6 +1007,7 @@ int runtime_memory_reset_guest_windows_quiescent(void) {
            !hook_map && !hook_unmap && !hook_invalidate;
     if(ok) {
         uwp_swap_disabled=0;
+        uwp_swap_eviction_failed=0;
         uwp_swap_cursor=uwp_swap_view_cursor=0;
         uwp_swap_out=uwp_swap_in=uwp_swap_disk_pages=uwp_swap_views=0;
         uwp_swap_hash_checks=uwp_swap_hash_errors=uwp_swap_view_evictions=0;

@@ -185,7 +185,7 @@ static int uwp_detach(UwpPage *page,int preserve) {
         page->placed=0;
     } else if(page->kind==3||page->kind==4) {
         physical->hash_valid=0;
-        uwp_swap_unmap_view(page);
+        if(!uwp_swap_unmap_view(page)) uwp_fail("required swap detach",page->address);
     } else if(page->kind==2) {
         if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)page->address,MEM_PRESERVE_PLACEHOLDER)) uwp_fail("alias page unmap",page->address);
     }
@@ -212,7 +212,7 @@ static int uwp_promote(UwpPhysical *physical,uint64_t offset) {
     DWORD old;
     if(owner) {
         if(owner->kind==3||owner->kind==4) {
-            uwp_swap_unmap_view(owner);
+            if(!uwp_swap_unmap_view(owner)) uwp_fail("required swap promotion",owner->address);
             if(!uwp_swap_transfer(owner->physical,alias,0)) uwp_fail("promoted page read",owner->address);
             if(physical->hash_valid) {
                 ++uwp_swap_hash_checks;

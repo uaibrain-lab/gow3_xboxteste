@@ -17,6 +17,9 @@ static uint64_t uwp_swap_hash_checks,uwp_swap_hash_errors,uwp_swap_view_eviction
 static uint64_t uwp_swap_view_limit=UINT64_C(64)*1024*1024/PAGE;
 static size_t uwp_swap_cursor,uwp_swap_view_cursor;
 static int uwp_swap_disabled,uwp_swap_started;
+/* A failed eviction must retain resident authoritative data. Existing disk
+ * pages are still readable; only background/new eviction is disabled. */
+static int uwp_swap_eviction_failed;
 static pthread_mutex_t uwp_pager_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_t uwp_pager_thread;
 static int uwp_pager_stop,uwp_pager_closed;
@@ -82,16 +85,50 @@ static void uwp_swap_coalesce(UwpPage *page) {
         uwp_fail("swap placeholder coalesce",page->address);
     page->split=0;
 }
-static void uwp_swap_unmap_view(UwpPage *page) {
+/* Caller holds the VM and commit locks. Preserve actual host protections,
+ * including GPU restrictions, on any failure before a mapping is removed. */
+static void uwp_swap_restore_protection(UwpPage *page,unsigned changed,const DWORD old[4]) {
+    DWORD ignored;
+    for(unsigned i=0;i<4;++i) if(changed&(1u<<i))
+        if(!VirtualProtectFromApp((void *)(page->address+i*4096),4096,old[i],&ignored))
+            uwp_fail("swap protection rollback",page->address+i*4096);
+}
+static int uwp_swap_try_freeze(UwpPage *page,unsigned mask,DWORD old[4],unsigned *changed) {
+    *changed=0;
+    for(unsigned i=0;i<4;++i) if(mask&(1u<<i)) {
+        if(!VirtualProtectFromApp((void *)(page->address+i*4096),4096,PAGE_READONLY,&old[i])) {
+            uwp_swap_restore_protection(page,*changed,old);
+            return 0;
+        }
+        *changed|=1u<<i;
+    }
+    return 1;
+}
+static int uwp_swap_eviction_error(const char *what,UwpPage *page) {
+    if(!uwp_swap_eviction_failed)
+        fprintf(stderr,"UWP swap: %s at %p; resident bytes retained, eviction disabled for session\n",
+                what,(void*)page->address);
+    uwp_swap_eviction_failed=1;
+    return 0;
+}
+static int uwp_swap_unmap_view(UwpPage *page) {
     UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
     if(physical->frame) {
-        DWORD old;
+        DWORD old[4]; unsigned changed=0,mask=0;
         for(unsigned i=0;i<4;++i) if((page->view_mask&(1u<<i)) && (page->protection[i]&PROT_WRITE))
-            if(!VirtualProtectFromApp((void *)(page->address+i*4096),4096,PAGE_READONLY,&old))
-                uwp_fail("swap frame write protection",page->address);
+            mask|=1u<<i;
+        if(!uwp_swap_try_freeze(page,mask,old,&changed))
+            return uwp_swap_eviction_error("frame freeze failed",page);
         unsigned char *data=uwp_swap_alias+(physical->frame-1)*PAGE;
-        physical->hash=uwp_swap_hash(data); physical->hash_valid=1;
-        if(!uwp_swap_transfer(page->physical,data,1)) uwp_fail("swap frame write",page->address);
+        uint64_t hash=uwp_swap_hash(data);
+        if(!uwp_swap_transfer(page->physical,data,1)) {
+            /* A short write may damage disk backing. Keep the live frame
+             * and its view mask; never claim that its disk copy is valid. */
+            physical->hash_valid=0;
+            uwp_swap_restore_protection(page,changed,old);
+            return uwp_swap_eviction_error("frame write failed",page);
+        }
+        physical->hash=hash; physical->hash_valid=1;
     }
     for(unsigned i=0;i<4;++i) if(page->view_mask&(1u<<i))
         if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)(page->address+i*4096),MEM_PRESERVE_PLACEHOLDER))
@@ -103,6 +140,7 @@ static void uwp_swap_unmap_view(UwpPage *page) {
         --uwp_swap_frame_count; physical->frame=0;
     }
     page->kind=4;
+    return 1;
 }
 static int uwp_swap_view_room(UwpPage *exclude) {
     for(size_t n=0;uwp_swap_frame_count>=uwp_swap_view_limit && n<uwp_count;++n) {
@@ -111,8 +149,7 @@ static int uwp_swap_view_room(UwpPage *exclude) {
         if(page==exclude || !page->mapped || (page->kind!=3&&page->kind!=4)) continue;
         UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
         if(physical->pinned || !physical->frame) continue;
-        physical->hash_valid=0;
-        uwp_swap_unmap_view(page);
+        if(uwp_swap_eviction_failed || !uwp_swap_unmap_view(page)) break;
         ++uwp_swap_view_evictions;
     }
     return uwp_swap_frame_count<uwp_swap_view_limit;
@@ -189,7 +226,7 @@ static int uwp_swap_protect(UwpPage *page,unsigned index,int prot) {
     return 1;
 }
 static uint64_t uwp_swap_page_out_locked(uint64_t bytes,UwpPage *exclude,int include_views) {
-    if(!uwp_swap_open()) return 0;
+    if(uwp_swap_eviction_failed || !uwp_swap_open()) return 0;
     uint64_t released=0;
     for(size_t scanned=0;scanned<uwp_count && released<bytes;++scanned) {
         if(uwp_swap_cursor>=uwp_count) uwp_swap_cursor=0;
@@ -199,8 +236,7 @@ static uint64_t uwp_swap_page_out_locked(uint64_t bytes,UwpPage *exclude,int inc
         UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
         if(physical->pinned || physical->references!=1 || physical->section) continue;
         if(page->kind==3) {
-            physical->hash_valid=0;
-            uwp_swap_unmap_view(page);
+            if(!uwp_swap_unmap_view(page)) break;
             released+=PAGE; uwp_swap_out+=PAGE;
             continue;
         }
@@ -208,12 +244,19 @@ static uint64_t uwp_swap_page_out_locked(uint64_t bytes,UwpPage *exclude,int inc
         for(unsigned i=0;i<4;++i)
             if(!(page->protection[i]&PROT_READ)||(page->protection[i]&PROT_EXEC)) readable=0;
         if(!readable) continue;
-        DWORD old;
-        for(unsigned i=0;i<4;++i)
-            if(!VirtualProtectFromApp((void *)(page->address+i*4096),4096,PAGE_READONLY,&old))
-                uwp_fail("swap write protection",page->address);
-        physical->hash=uwp_swap_hash((void *)page->address); physical->hash_valid=1;
-        if(!uwp_swap_transfer(page->physical,(void *)page->address,1)) uwp_fail("swap private write",page->address);
+        DWORD old[4]; unsigned changed;
+        if(!uwp_swap_try_freeze(page,15,old,&changed)) {
+            uwp_swap_eviction_error("private freeze failed",page);
+            break;
+        }
+        uint64_t hash=uwp_swap_hash((void *)page->address);
+        if(!uwp_swap_transfer(page->physical,(void *)page->address,1)) {
+            physical->hash_valid=0;
+            uwp_swap_restore_protection(page,changed,old);
+            uwp_swap_eviction_error("private write failed",page);
+            break;
+        }
+        physical->hash=hash; physical->hash_valid=1;
         if(!VirtualFree((void *)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
             uwp_fail("swap private page release",page->address);
         page->placed=0;
