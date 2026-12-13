@@ -11,6 +11,8 @@
 #include <string_view>
 #ifdef GOW3_EMBEDDED_HOST
 #include <atomic>
+#include <vector>
+#include <mutex>
 extern "C" int runtime_guest_stop_requested(void);
 #endif
 
@@ -19,8 +21,44 @@ namespace Libraries::AvPlayer {
 // An unclosed player may still own guest allocator callbacks, even if its
 // decoders have ended. Never free its guest image on that basis alone.
 static std::atomic<unsigned> live_players{0};
+static std::mutex player_registry_mutex;
+static std::vector<AvPlayer*> players;
+static bool register_player(AvPlayer* player) {
+    try {
+        std::lock_guard lock(player_registry_mutex);
+        players.push_back(player);
+        live_players.fetch_add(1,std::memory_order_release);
+        return true;
+    } catch (...) { return false; }
+}
+static bool claim_player(AvPlayer* player) {
+    std::lock_guard lock(player_registry_mutex);
+    for (auto it=players.begin();it!=players.end();++it) {
+        if (*it==player) { players.erase(it); return true; }
+    }
+    return false;
+}
 extern "C" int gow3_avplayer_quiescent(void) {
     return live_players.load(std::memory_order_acquire)==0;
+}
+// Called exclusively after terminal stop AND the native/HLE drain gate.
+// No guest allocator or file callback may run on the coordinator; the
+// guest heap and file descriptor registry remain alive until later stages.
+extern "C" int gow3_avplayer_shutdown_orphans_quiescent(void) {
+    if (!runtime_guest_stop_requested()) return 0;
+    for (;;) {
+        AvPlayer* player=nullptr;
+        {
+            std::lock_guard lock(player_registry_mutex);
+            if (players.empty()) break;
+            player=players.back();
+            players.pop_back();
+        }
+        AvOrphanCleanupScope terminal;
+        delete player; // joins already drained native worker handles
+        live_players.fetch_sub(1,std::memory_order_release);
+    }
+    return gow3_avplayer_quiescent();
 }
 #endif
 
@@ -56,6 +94,7 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
     // A guest callback cannot synchronously destroy the worker that is
     // invoking it. Return a real error; the external game owner may retry.
     if(Kernel::Thread::InWorker() || AvGuestCallbackScope::Active()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+    if (!claim_player(handle)) return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
 #endif
     delete handle;
 #ifdef GOW3_EMBEDDED_HOST
@@ -138,9 +177,11 @@ AvPlayerHandle PS4_SYSV_ABI sceAvPlayerInit(AvPlayerInitData* data) {
 
 #ifdef GOW3_EMBEDDED_HOST
     if(runtime_guest_stop_requested()) return nullptr;
-    auto* player=new AvPlayer(*data);
-    live_players.fetch_add(1,std::memory_order_release);
-    return player;
+    try {
+        auto player=std::make_unique<AvPlayer>(*data);
+        if (!register_player(player.get())) return nullptr;
+        return player.release();
+    } catch (...) { return nullptr; }
 #else
     return new AvPlayer(*data);
 #endif
@@ -170,10 +211,14 @@ s32 PS4_SYSV_ABI sceAvPlayerInitEx(const AvPlayerInitDataEx* p_data, AvPlayerHan
 
 #ifdef GOW3_EMBEDDED_HOST
     if(runtime_guest_stop_requested()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
-#endif
+    *p_player=nullptr;
+    try {
+        auto player=std::make_unique<AvPlayer>(data);
+        if (!register_player(player.get())) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+        *p_player=player.release();
+    } catch (...) { return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED; }
+#else
     *p_player = new AvPlayer(data);
-#ifdef GOW3_EMBEDDED_HOST
-    live_players.fetch_add(1,std::memory_order_release);
 #endif
     return ORBIS_OK;
 }

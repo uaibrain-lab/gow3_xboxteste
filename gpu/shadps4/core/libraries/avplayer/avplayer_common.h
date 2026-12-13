@@ -22,6 +22,14 @@ struct AvGuestCallbackScope {
     ~AvGuestCallbackScope() { --depth; }
     static bool Active() { return depth!=0; }
 };
+// Only the terminal coordinator may use this scope, after all native
+// guest and callback workers are proven drained.
+struct AvOrphanCleanupScope {
+    inline static thread_local unsigned depth=0;
+    AvOrphanCleanupScope() { ++depth; }
+    ~AvOrphanCleanupScope() { --depth; }
+    static bool Active() { return depth!=0; }
+};
 #endif
 
 enum class AvState {
