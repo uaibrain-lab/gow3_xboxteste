@@ -1,6 +1,10 @@
 /* Exercise the actual UWP protection/VEH recovery implementation with a
  * synthetic x64 guest loop. No copyrighted image or game is required. */
+#ifdef GOW3_NX_STANDALONE_TEST
+#include "nx_test_compat.h"
+#else
 #include "runtime.h"
+#endif
 #include "runtime_stop.h"
 #include "guest_boundary.h"
 #include <windows.h>
@@ -41,6 +45,10 @@ static DWORD WINAPI worker(void *arg) {
         return 2; // the synthetic guest cannot naturally return
     }
     boundary=NULL;
+    if(!runtime_guest_stop_requested()) {
+        LeaveCriticalSection(&host_lock);
+        return 3;
+    }
     LeaveCriticalSection(&host_lock);
     InterlockedExchange(&returned,1);
     return 0;

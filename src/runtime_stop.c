@@ -1,4 +1,8 @@
+#ifdef GOW3_NX_STANDALONE_TEST
+#include "nx_test_compat.h"
+#else
 #include "runtime.h"
+#endif
 #include "runtime_stop.h"
 #include "guest_boundary.h"
 #ifdef GOW3_EMBEDDED_HOST
@@ -37,6 +41,16 @@ static SRWLOCK code_lock=SRWLOCK_INIT;
 static CodeRange *ranges;
 static size_t range_count,range_capacity;
 static int code_ready;
+static int dynamic_exec_seen;
+/* The static loader registry cannot describe dynamically mapped code.
+ * Reject arming rather than claiming a terminal stop with unknown code. */
+int runtime_stop_note_dynamic_exec(void) {
+    AcquireSRWLockExclusive(&code_lock);
+    int ok=!runtime_guest_stop_requested();
+    if(ok) dynamic_exec_seen=1;
+    ReleaseSRWLockExclusive(&code_lock);
+    return ok;
+}
 /* 0 inactive, 1 arming, 2 armed, 3 partial. Immutable range registry
  * after publish; phase is visible before the first protection change. */
 static int trap_phase;
@@ -77,15 +91,15 @@ static int revoke_execute(CodeRange range) {
             if(info.Protect&PAGE_GUARD) return 0;
             replacement|=info.Protect&(PAGE_NOCACHE|PAGE_WRITECOMBINE);
             if(!VirtualProtect((void*)at,end-at,replacement,&old)) return 0;
-            if(!FlushInstructionCache(GetCurrentProcess(),(void*)at,end-at)) return 0;
         }
+        if(!FlushInstructionCache(GetCurrentProcess(),(void*)at,end-at)) return 0;
         at=end;
     }
     return 1;
 }
 int runtime_stop_request_terminal(void) {
     AcquireSRWLockExclusive(&code_lock);
-    if(!seal_mutation_admission()) {
+    if(dynamic_exec_seen || !seal_mutation_admission()) {
         ReleaseSRWLockExclusive(&code_lock);
         return 0;
     }
@@ -94,6 +108,9 @@ int runtime_stop_request_terminal(void) {
         ReleaseSRWLockExclusive(&code_lock);
         return ok;
     }
+    /* Publish cancellation before the first execute fault: every worker
+     * recovering through its boundary must run terminal owner cleanup. */
+    int cancel=runtime_request_guest_stop();
     int ok=1;
     if(__atomic_load_n(&trap_phase,__ATOMIC_ACQUIRE)!=2) {
         __atomic_store_n(&trap_phase,1,__ATOMIC_RELEASE);
@@ -106,7 +123,6 @@ int runtime_stop_request_terminal(void) {
         /* No rollback after threads may have left. Retry remaining ranges. */
         __atomic_store_n(&trap_phase,ok ? 2 : 3,__ATOMIC_RELEASE);
     }
-    int cancel=runtime_request_guest_stop();
     ReleaseSRWLockExclusive(&code_lock);
     return ok && cancel;
 }
@@ -144,6 +160,7 @@ int runtime_stop_handle_execute_fault(void *exception_info) {
 #else
 int runtime_stop_register_exec(void *base,size_t size) { (void)base; (void)size; return 1; }
 void runtime_stop_publish_code(void) {}
+int runtime_stop_note_dynamic_exec(void) { return 1; }
 int runtime_stop_request_terminal(void) { return runtime_request_guest_stop(); }
 int runtime_stop_handle_execute_fault(void *info) { (void)info; return 0; }
 #endif
@@ -156,7 +173,7 @@ int runtime_stop_reset_quiescent(void) {
 #ifdef GOW3_EXPERIMENTAL_NX_STOP
     AcquireSRWLockExclusive(&code_lock);
     __atomic_store_n(&trap_phase,0,__ATOMIC_RELEASE);
-    free(ranges); ranges=NULL; range_count=range_capacity=0; code_ready=0;
+    free(ranges); ranges=NULL; range_count=range_capacity=0; code_ready=0; dynamic_exec_seen=0;
     ReleaseSRWLockExclusive(&code_lock);
 #endif
     return 1;

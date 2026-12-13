@@ -9,6 +9,7 @@ int runtime_stop_begin_mutation(void);
 void runtime_stop_end_mutation(void);
 int runtime_stop_register_exec(void *base,size_t size);
 void runtime_stop_publish_code(void);
+int runtime_stop_note_dynamic_exec(void);
 int runtime_stop_request_terminal(void);
 int runtime_stop_handle_execute_fault(void *exception_info);
 int runtime_stop_reset_quiescent(void);

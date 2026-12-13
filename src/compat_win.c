@@ -7,7 +7,11 @@
 #include <bcrypt.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef GOW3_NX_STANDALONE_TEST
+#include "nx_test_compat.h"
+#else
 #include "compat_win.h"
+#endif
 
 /* spartanport_jmp_buf: rbx rbp rdi rsi r12-r15 (0-56), rsp after return (64), return address (72),
  * xmm6-15 (80-239), mxcsr (240), x87 control word (244). */
@@ -35,6 +39,7 @@ __asm__(".text\n"
         "    movups 224(%rcx),%xmm15\n    ldmxcsr 240(%rcx)\n    fldcw 244(%rcx)\n"
         "    mov 64(%rcx),%rsp\n    jmp *72(%rcx)\n");
 
+#ifndef GOW3_NX_STANDALONE_TEST
 int compat_errno_from_win32(unsigned long error) {
     switch (error) {
     case ERROR_SUCCESS: return 0;
@@ -159,4 +164,5 @@ int compat_cpu_times(int who, int64_t *user_us, int64_t *kernel_us) {
     *kernel_us = (int64_t)(((uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) / 10);
     return 0;
 }
+#endif /* !GOW3_NX_STANDALONE_TEST */
 #endif

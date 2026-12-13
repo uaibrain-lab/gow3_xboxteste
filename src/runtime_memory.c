@@ -8,6 +8,7 @@
  * encode 40-bit addresses, so host-default 0x7f... addresses would not fit. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_stop.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -514,6 +515,9 @@ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags,
     return result;
 }
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
+#ifdef GOW3_EMBEDDED_HOST
+    if((prot&4) && !runtime_stop_note_dynamic_exec()) return INVALID;
+#endif
     write_lock();
     int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
     write_unlock();
@@ -593,6 +597,9 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     return result;
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
+#ifdef GOW3_EMBEDDED_HOST
+    if((prot&4) && !runtime_stop_note_dynamic_exec()) return INVALID;
+#endif
     write_lock();
     int32_t result=map_flexible_locked(inout,size,prot,flags);
     write_unlock();
@@ -641,6 +648,9 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     return 0;
 }
 static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot) {
+#ifdef GOW3_EMBEDDED_HOST
+    if((prot&4) && !runtime_stop_note_dynamic_exec()) return INVALID;
+#endif
     write_lock();
     int32_t result=protect_locked((uintptr_t)address,size,prot,-1);
     write_unlock();
