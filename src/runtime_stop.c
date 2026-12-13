@@ -38,16 +38,18 @@ int runtime_stop_prepare_boundary_redirect(void *exception_info) {
 #endif
     unsigned long long *target=runtime_guest_callback_target();
     if(!target) target=gow3_probe_main_boundary();
+    const int stack_buffer=target!=NULL;
     if(!target) target=runtime_thread_entry_boundary();
     if(!target) return 0;
     CONTEXT *ctx=info->ContextRecord;
     const NT_TIB *tib=(const NT_TIB*)NtCurrentTeb();
     const uintptr_t lo=(uintptr_t)tib->StackLimit,hi=(uintptr_t)tib->StackBase;
     const uintptr_t rsp=(uintptr_t)ctx->Rsp,buf=(uintptr_t)target;
-    /* Validate the buffer itself BEFORE reading saved registers. Reject a
-     * foreign stack, an exhausted stack or a non-stack recovery object. */
-    if(lo>=hi || hi-lo<256 || rsp<lo || rsp>=hi ||
-       buf<rsp || buf>hi-256 || (buf&7)) return 0;
+    /* Callback/main buffers belong to this stack. A worker's buffer is
+     * stored in its checked current GuestThread record, not on its stack.
+     * In both cases the saved RSP must belong to this native thread. */
+    if(lo>=hi || hi-lo<256 || rsp<lo || rsp>=hi || (buf&7)) return 0;
+    if(stack_buffer && (buf<rsp || buf>hi-256)) return 0;
     const uintptr_t saved=(uintptr_t)target[8],ret=(uintptr_t)target[9];
     if(saved<rsp || saved>=hi || (saved&15)) return 0;
     MEMORY_BASIC_INFORMATION page;
