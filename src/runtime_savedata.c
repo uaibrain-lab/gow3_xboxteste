@@ -66,7 +66,7 @@ _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name sear
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
 static char title_id[16]="UNKNOWN";
-static struct { int used, stop_mutation, read_only; char host[700], meta[700]; } slots[SLOTS];
+static struct { int used, read_only; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
@@ -183,7 +183,6 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     slots[slot].used=1;
 #ifdef GOW3_EMBEDDED_HOST
     slots[slot].read_only=(mode & MODE_RDONLY)!=0;
-    slots[slot].stop_mutation=!slots[slot].read_only;
 #endif
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
@@ -193,7 +192,7 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
 #ifdef GOW3_EMBEDDED_HOST
-    if (runtime_file_mount_access(result->point.data,host,slots[slot].read_only)) {
+    if (runtime_file_mount_save(result->point.data,host,slots[slot].read_only,!exists)) {
 #else
     if (runtime_file_mount(result->point.data,host)) {
 #endif
@@ -210,14 +209,15 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
 }
 static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
 #ifdef GOW3_EMBEDDED_HOST
-    /* Creating a mount is itself a mutation. Only writable mounts retain
-     * the transaction lease after a successful mount; read-only mounts
-     * enforce their access mode in the file and metadata APIs. */
+    /* The mount call is protected while it executes. A clean existing
+     * save mount is not a transaction until a mutating operation begins.
+     * Creation and the first write-intent retain a separate mount lease
+     * in the file table until explicit unmount. */
     if(!runtime_stop_begin_mutation()) return ERR_INTERNAL;
 #endif
     int32_t r=mount_impl(user,title,dir,mode,result);
 #ifdef GOW3_EMBEDDED_HOST
-    if(r || (mode & MODE_RDONLY)) runtime_stop_end_mutation();
+    runtime_stop_end_mutation();
 #endif
     return r;
 }
@@ -248,10 +248,6 @@ static ABI int32_t save_umount(const MountPoint *point) {
     int slot=slot_of(point);
     if (slot>=0) {
         runtime_file_unmount(point->data);
-#ifdef GOW3_EMBEDDED_HOST
-        if(slots[slot].stop_mutation) runtime_stop_end_mutation();
-        slots[slot].stop_mutation=0;
-#endif
         slots[slot].used=0;
     }
     pthread_mutex_unlock(&lock);
@@ -265,6 +261,9 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const 
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_NOT_MOUNTED; }
 #ifdef GOW3_EMBEDDED_HOST
     if(slots[slot].read_only) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
+#endif
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_file_mark_save_dirty(point->data)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
 #endif
     Param p; read_param(slots[slot].meta,&p);
     switch (type) {
@@ -292,6 +291,9 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     if(slot>=0 && slots[slot].read_only) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
 #endif
     if (slot>=0) {
+#ifdef GOW3_EMBEDDED_HOST
+        if(runtime_file_mark_save_dirty(point->data)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
+#endif
         char path[700]; snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
         FILE *f=fopen(path,"wb");
         r=finish_write(f,f&&fwrite(icon->buffer,1,icon->data_size,f)==icon->data_size) ? 0 : ERR_INTERNAL;
@@ -453,9 +455,6 @@ int runtime_savedata_shutdown_quiescent(void) {
         char point[32];
         snprintf(point,sizeof(point),"/savedata%d",i);
         runtime_file_unmount(point);
-#ifdef GOW3_EMBEDDED_HOST
-        if(slots[i].stop_mutation) runtime_stop_end_mutation();
-#endif
     }
     memset(slots,0,sizeof(slots));
     memset(memory_path,0,sizeof(memory_path));

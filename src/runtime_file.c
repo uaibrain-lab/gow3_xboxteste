@@ -50,7 +50,7 @@ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 typedef struct { int used, host, writable, stop_mutation; Listing *dir; size_t position; char path[512]; } File;
-typedef struct { char guest[64]; char host[512]; int read_only; } Mount;
+typedef struct { char guest[64]; char host[512]; int read_only, save_transaction, dirty_lease; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
@@ -112,15 +112,23 @@ void runtime_file_profile_report(void) {
 #undef IO_TAKE
 }
 
-int runtime_file_mount_access(const char *guest,const char *host,int read_only) {
+static int mount_access_impl(const char *guest,const char *host,int read_only,int save_transaction,int dirty) {
     if(!guest || !host || !*guest || !*host || strlen(guest)>=64 || strlen(host)>=512) return -1;
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
+        /* Never replace a live save mount, even with an identical name. */
+        if(save_transaction || mounts[i].save_transaction) { pthread_mutex_unlock(&lock); return -1; }
         snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);
         mounts[i].read_only=read_only;
         pthread_mutex_unlock(&lock); return 0;
     }
     if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
+#ifdef GOW3_EMBEDDED_HOST
+    if(dirty && !runtime_stop_begin_mutation()) { pthread_mutex_unlock(&lock); return -1; }
+#endif
+    mounts[mount_count]=(Mount){0};
+    mounts[mount_count].save_transaction=save_transaction;
+    mounts[mount_count].dirty_lease=dirty;
     snprintf(mounts[mount_count].guest,64,"%s",guest);
     snprintf(mounts[mount_count].host,512,"%s",host);
     mounts[mount_count].read_only=read_only;
@@ -128,12 +136,40 @@ int runtime_file_mount_access(const char *guest,const char *host,int read_only) 
     pthread_mutex_unlock(&lock);
     return 0;
 }
+int runtime_file_mount_access(const char *guest,const char *host,int read_only) {
+    return mount_access_impl(guest,host,read_only,0,0);
+}
+#ifdef GOW3_EMBEDDED_HOST
+int runtime_file_mount_save(const char *guest,const char *host,int read_only,int created) {
+    return mount_access_impl(guest,host,read_only,1,created);
+}
+static int mark_mount_dirty_locked(Mount *m) {
+    if(m->read_only) return EROFS;
+    if(m->save_transaction && !m->dirty_lease) {
+        if(!runtime_stop_begin_mutation()) return ECANCELED;
+        m->dirty_lease=1;
+    }
+    return 0;
+}
+int runtime_file_mark_save_dirty(const char *guest) {
+    int result=ENOENT;
+    pthread_mutex_lock(&lock);
+    for(size_t i=0;i<mount_count;++i) if(mounts[i].save_transaction && !strcmp(mounts[i].guest,guest)) {
+        result=mark_mount_dirty_locked(&mounts[i]); break;
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+#endif
 int runtime_file_mount(const char *guest,const char *host) {
     return runtime_file_mount_access(guest,host,0);
 }
 void runtime_file_unmount(const char *guest) {
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
+#ifdef GOW3_EMBEDDED_HOST
+        if(mounts[i].dirty_lease) runtime_stop_end_mutation();
+#endif
         mounts[i]=mounts[--mount_count]; break;
     }
     pthread_mutex_unlock(&lock);
@@ -158,12 +194,18 @@ void runtime_file_configure(const char *app0,const char *user) {
 static int translate_access(const char *guest,char *out,size_t size,int mutation) {
     if (!guest || !*guest) return ENOENT;
     char buffer[1024];
-    if (guest[0]!='/') snprintf(buffer,sizeof(buffer),"/app0/%s",guest);
-    else snprintf(buffer,sizeof(buffer),"%s",guest);
+    int n=guest[0]!='/' ? snprintf(buffer,sizeof(buffer),"/app0/%s",guest)
+                       : snprintf(buffer,sizeof(buffer),"%s",guest);
+    if(n<0 || (size_t)n>=sizeof(buffer)) return ENAMETOOLONG;
+#ifdef _WIN32
+    /* Do not let Win32 separators or alternate streams bypass the mount
+     * boundary and the save transaction accounting. */
+    if(strchr(buffer,'\\') || strchr(buffer,':')) return EACCES;
+#endif
     for (const char *p=buffer;(p=strstr(p,".."));p+=2)
         if ((p==buffer || p[-1]=='/') && (p[2]==0 || p[2]=='/')) return EACCES;
     pthread_mutex_lock(&lock);
-    size_t best=0; const Mount *m=NULL;
+    size_t best=0; Mount *m=NULL;
     for (size_t i=0;i<mount_count;++i) {
         size_t n=strlen(mounts[i].guest);
         if (!strncmp(buffer,mounts[i].guest,n) && (buffer[n]=='/' || !buffer[n]) && n>best) { best=n; m=&mounts[i]; }
@@ -172,6 +214,9 @@ static int translate_access(const char *guest,char *out,size_t size,int mutation
     if (!m) result=ENOENT;
     else if(mutation && m->read_only) result=EROFS;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
+#ifdef GOW3_EMBEDDED_HOST
+    else if(mutation) result=mark_mount_dirty_locked(m);
+#endif
     pthread_mutex_unlock(&lock);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     return result;
@@ -403,6 +448,10 @@ int runtime_file_shutdown_quiescent(void) {
     }
     int ok=!durable_close_failed;
     if (ok) {
+#ifdef GOW3_EMBEDDED_HOST
+        for(size_t i=0;i<mount_count;++i)
+            if(mounts[i].dirty_lease) runtime_stop_end_mutation();
+#endif
         memset(mounts,0,sizeof(mounts));
         mount_count=0;
         snprintf(user_root,sizeof(user_root),"user");
