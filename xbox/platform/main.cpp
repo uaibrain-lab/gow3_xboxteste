@@ -786,6 +786,7 @@ extern "C" int gow3_uwp_restore_boot_environment_quiescent() {
 }
 #ifdef GOW3_EMBEDDED_HOST
 extern "C" int runtime_request_guest_stop(void);
+extern "C" int runtime_stop_request_terminal(void);
 extern "C" int runtime_guest_stop_requested(void);
 extern "C" int runtime_guest_exit_status(int* status);
 extern "C" void runtime_guest_stop_clear_quiescent(void);
@@ -876,7 +877,7 @@ extern "C" int gow3_uwp_request_guest_stop() {
        embedded_run_state==EmbeddedRunState::ReleasePending ||
        embedded_run_state==EmbeddedRunState::ReleasedTerminal ||
        embedded_run_state==EmbeddedRunState::RearmPending) return 0;
-    return runtime_request_guest_stop();
+    return runtime_stop_request_terminal();
 }
 
 // Internal one-shot coordinator. Caller has joined the main loader thread

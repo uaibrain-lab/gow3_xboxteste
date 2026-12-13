@@ -6,6 +6,7 @@
 #include <string.h>
 #include <inttypes.h>
 #include "runtime.h"
+#include "runtime_stop.h"
 #include "cpu_check.h"
 #include "isa_rewrite.h"
 #include "orb_hook.h"
@@ -60,6 +61,9 @@ static _Thread_local spartanport_jmp_buf *bootstrap_recovery;
  * on the dedicated native loader thread can return through this boundary. */
 static _Thread_local spartanport_jmp_buf *main_exit_recovery;
 static _Thread_local int main_exit_status;
+unsigned long long *gow3_probe_main_boundary(void) {
+    return main_exit_recovery ? *main_exit_recovery : NULL;
+}
 void gow3_probe_exit_main(int status) {
     if (!main_exit_recovery) return;
     main_exit_status=status;
@@ -155,6 +159,9 @@ static void protect(void *p, size_t size, unsigned flags) {
     else if (flags & 4) mode = PAGE_READONLY;
     if (!VirtualProtect(p, size, mode, &old)) fail("VirtualProtect failed");
     FlushInstructionCache(GetCurrentProcess(), p, size);
+#ifdef GOW3_EMBEDDED_HOST
+    if ((flags & 1) && !runtime_stop_register_exec(p,size)) fail("guest executable range registration failed");
+#endif
 #else
     int mode = ((flags & 4) ? PROT_READ : 0) | ((flags & 2) ? PROT_WRITE : 0) | ((flags & 1) ? PROT_EXEC : 0);
     if (mprotect(p, size, mode)) fail("mprotect failed");
@@ -336,6 +343,10 @@ static void isa_context_regs(CONTEXT *c, IsaRegs *regs, int to_context) {
 static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
+#ifdef GOW3_EMBEDDED_HOST
+    int stop_fault=runtime_stop_handle_execute_fault(info);
+    if(stop_fault) return stop_fault>0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+#endif
     if (code==EXCEPTION_BREAKPOINT && isa_table) {
         /* An int3 ISA site: emulated here; any other breakpoint goes on to the report below. */
         IsaRegs regs;
@@ -1351,6 +1362,9 @@ int main(int argc, char **argv) {
             executable_entry = 1;
     }
     if (!executable_entry) fail("entry is not executable");
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_stop_publish_code();
+#endif
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     publish_engine_fps();
 #ifdef GOW3_EMBEDDED_HOST
@@ -1452,6 +1466,7 @@ int main(int argc, char **argv) {
  * stop request may jump here while native/HLE code is executing. */
 int gow3_probe_main(int argc,char **argv) {
     if (bootstrap_recovery || main_exit_recovery || loader_released || argc<2 || !argv || runtime_guest_stop_requested()) return 20;
+    main_exit_status=0;
     spartanport_jmp_buf recovery;
     bootstrap_recovery=&recovery;
     int result;
@@ -1520,6 +1535,7 @@ int gow3_probe_reset_loader_quiescent(void) {
         import_count || module_count || entered_game || gpu_enabled || bootstrap_recovery || main_exit_recovery) return 0;
     for (size_t i=0;i<sizeof(loader_files)/sizeof(loader_files[0]);++i)
         if (loader_files[i]) return 0;
+    if (!runtime_stop_reset_quiescent()) return 0;
     loader_released=0;
     return 1;
 }
