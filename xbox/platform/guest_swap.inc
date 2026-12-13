@@ -11,7 +11,6 @@ extern void gow3_uwp_pager_thread_uninit(void);
 static HANDLE uwp_swap_file=INVALID_HANDLE_VALUE,uwp_swap_section;
 static unsigned char *uwp_swap_alias,*uwp_swap_frames;
 static uint64_t uwp_swap_frame_count;
-static unsigned char uwp_swap_copy[16384];
 static uint64_t uwp_swap_out,uwp_swap_in,uwp_swap_disk_pages,uwp_swap_views;
 static uint64_t uwp_swap_hash_checks,uwp_swap_hash_errors,uwp_swap_view_evictions;
 static uint64_t uwp_swap_view_limit=UINT64_C(64)*1024*1024/PAGE;
@@ -158,18 +157,20 @@ static unsigned char *uwp_swap_bytes(uint64_t offset) {
     UwpPhysical *physical=&uwp_physical[offset/PAGE];
     if(!physical->frame) {
         UwpPage *page=uwp_page(physical->owner);
-        if(!uwp_swap_section || !uwp_swap_view_room(page)) uwp_fail("swap frame capacity",physical->owner);
+        if(!uwp_swap_section || !uwp_swap_view_room(page)) return NULL;
         uint64_t frame=0;
         while(frame<uwp_swap_view_limit && uwp_swap_frames[frame]) ++frame;
-        if(frame==uwp_swap_view_limit) uwp_fail("swap frame bookkeeping",physical->owner);
+        if(frame==uwp_swap_view_limit) return NULL;
         unsigned char *data=uwp_swap_alias+frame*PAGE;
-        if(!VirtualAllocFromApp(data,PAGE,MEM_COMMIT,PAGE_READWRITE)) uwp_fail("swap frame commit",physical->owner);
-        if(!uwp_swap_transfer(offset,data,0)) uwp_fail("swap frame read",physical->owner);
+        if(!VirtualAllocFromApp(data,PAGE,MEM_COMMIT,PAGE_READWRITE)) return NULL;
+        /* A failed read does not publish the frame or invalidate the old
+         * disk hash. The unused committed frame can be filled on retry. */
+        if(!uwp_swap_transfer(offset,data,0)) return NULL;
         if(physical->hash_valid) {
             ++uwp_swap_hash_checks;
             if(uwp_swap_hash(data)!=physical->hash) {
                 ++uwp_swap_hash_errors;
-                uwp_fail("swap integrity check",physical->owner);
+                return NULL;
             }
             physical->hash_valid=0;
         }
@@ -180,15 +181,21 @@ static unsigned char *uwp_swap_bytes(uint64_t offset) {
 }
 static int uwp_swap_write_backing(uint64_t offset,uint64_t within,const void *source,uint64_t size) {
     UwpPhysical *physical=&uwp_physical[offset/PAGE];
-    unsigned char *data=physical->frame ? uwp_swap_alias+(physical->frame-1)*PAGE : uwp_swap_copy;
-    if(!physical->frame && !uwp_swap_transfer(offset,data,0)) return 0;
+    /* Make a verified, owned resident frame authoritative before modifying
+     * it. Never overwrite the only valid disk copy with a partial I/O.
+     * The bounded frame pool writes it back only during checked eviction. */
+    if(within>PAGE || size>PAGE-within) return 0;
+    unsigned char *data=uwp_swap_bytes(offset);
+    if(!data) return 0;
     memcpy(data+within,source,(size_t)size);
     physical->hash_valid=0;
-    return physical->frame || uwp_swap_transfer(offset,data,1);
+    return 1;
 }
 static int uwp_swap_page_in(UwpPage *page) {
     UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
-    uwp_swap_bytes(page->physical);
+    /* Fault-time inability to restore a required page still fails closed.
+     * This is not a recoverable backing-write request. */
+    if(!uwp_swap_bytes(page->physical)) uwp_fail("required swap frame unavailable",page->address);
     unsigned before=page->view_mask;
     for(unsigned i=0;i<4;++i) {
         if((page->view_mask&(1u<<i)) || !page->protection[i]) continue;

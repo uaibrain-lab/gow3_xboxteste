@@ -1013,7 +1013,6 @@ int runtime_memory_reset_guest_windows_quiescent(void) {
         uwp_swap_hash_checks=uwp_swap_hash_errors=uwp_swap_view_evictions=0;
         uwp_faults=uwp_aliases=uwp_snapshots=uwp_moves=0;
         allocations=maps=flexible_maps=protects=queries=0;
-        memset(uwp_swap_copy,0,sizeof(uwp_swap_copy));
         uwp_windows_state=UWP_WINDOWS_ACTIVE;
         __atomic_store_n(&uwp_pager_stop,0,__ATOMIC_RELEASE);
         uwp_pager_closed=0;
