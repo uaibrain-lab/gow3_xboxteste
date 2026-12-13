@@ -559,7 +559,7 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
-static int64_t do_write(int fd,const void *buffer,uint64_t size) {
+static int64_t do_write_impl(int fd,const void *buffer,uint64_t size) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     ssize_t n;
@@ -572,7 +572,18 @@ static int64_t do_write(int fd,const void *buffer,uint64_t size) {
     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
     return n;
 }
-static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
+static int64_t do_write(int fd,const void *buffer,uint64_t size) {
+#ifdef GOW3_EMBEDDED_HOST
+    /* A concurrent close must not make an in-flight write invisible. */
+    if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
+#endif
+    int64_t r=do_write_impl(fd,buffer,size);
+#ifdef GOW3_EMBEDDED_HOST
+    if(fd>=3) runtime_stop_end_mutation();
+#endif
+    return r;
+}
+static int64_t do_pwrite_impl(int fd,const void *buffer,uint64_t size,int64_t offset) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     ssize_t n;
@@ -582,6 +593,17 @@ static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset)
 #endif
     n=pwrite(h,buffer,size,offset);
     return n<0 ? -errno : n;
+}
+static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
+#ifdef GOW3_EMBEDDED_HOST
+    /* A concurrent close must not make an in-flight write invisible. */
+    if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
+#endif
+    int64_t r=do_pwrite_impl(fd,buffer,size,offset);
+#ifdef GOW3_EMBEDDED_HOST
+    if(fd>=3) runtime_stop_end_mutation();
+#endif
+    return r;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
     File *f=get(fd);
@@ -691,7 +713,7 @@ static int64_t do_rename(const char *from,const char *to) {
 #endif
     return r;
 }
-static int64_t do_ftruncate(int fd,int64_t length) {
+static int64_t do_ftruncate_impl(int fd,int64_t length) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
 #ifdef _WIN32
@@ -699,6 +721,17 @@ static int64_t do_ftruncate(int fd,int64_t length) {
 #else
     return ftruncate(h,length) ? -errno : 0;
 #endif
+}
+static int64_t do_ftruncate(int fd,int64_t length) {
+#ifdef GOW3_EMBEDDED_HOST
+    /* A concurrent close must not make an in-flight write invisible. */
+    if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
+#endif
+    int64_t r=do_ftruncate_impl(fd,length);
+#ifdef GOW3_EMBEDDED_HOST
+    if(fd>=3) runtime_stop_end_mutation();
+#endif
+    return r;
 }
 static int64_t do_truncate_impl(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;

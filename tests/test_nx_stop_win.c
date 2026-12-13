@@ -1,0 +1,91 @@
+/* Exercise the actual UWP protection/VEH recovery implementation with a
+ * synthetic x64 guest loop. No copyrighted image or game is required. */
+#include "runtime.h"
+#include "runtime_stop.h"
+#include "guest_boundary.h"
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+static _Thread_local Gow3GuestBoundary *boundary;
+static volatile LONG stopped, returned, inside;
+static HANDLE ready;
+static CRITICAL_SECTION host_lock;
+static unsigned char *code;
+static int callback_case;
+__thread sigjmp_buf *runtime_fault_recover;
+int runtime_request_guest_stop(void) { InterlockedExchange(&stopped,1); return 1; }
+int runtime_guest_stop_requested(void) { return InterlockedCompareExchange(&stopped,0,0)!=0; }
+unsigned long long *runtime_guest_callback_target(void) {
+    return callback_case && boundary ? boundary->jump : NULL;
+}
+unsigned long long *gow3_probe_main_boundary(void) {
+    return !callback_case && boundary ? boundary->jump : NULL;
+}
+unsigned long long *runtime_thread_entry_boundary(void) { return NULL; }
+static LONG CALLBACK handler(EXCEPTION_POINTERS *info) {
+    int r=runtime_stop_handle_execute_fault(info);
+    return r>0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+static DWORD WINAPI worker(void *arg) {
+    (void)arg;
+    EnterCriticalSection(&host_lock);
+    Gow3GuestBoundary b;
+    boundary=&b;
+    if(!spartanport_setjmp(b.jump)) {
+        SetEvent(ready);
+        InterlockedExchange(&inside,1);
+        ((void (ABI *)(void))code)();
+        boundary=NULL;
+        LeaveCriticalSection(&host_lock);
+        return 2; // the synthetic guest cannot naturally return
+    }
+    boundary=NULL;
+    LeaveCriticalSection(&host_lock);
+    InterlockedExchange(&returned,1);
+    return 0;
+}
+static int run_case(int nested) {
+    callback_case=nested;
+    InterlockedExchange(&stopped,0);
+    InterlockedExchange(&returned,0);
+    InterlockedExchange(&inside,0);
+    ready=CreateEventW(NULL,TRUE,FALSE,NULL);
+    code=VirtualAlloc(NULL,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    if(!ready || !code) return 0;
+    code[0]=0xeb; code[1]=0xfe; // local infinite loop
+    DWORD old;
+    if(!VirtualProtect(code,4096,PAGE_EXECUTE_READ,&old) ||
+       !FlushInstructionCache(GetCurrentProcess(),code,4096) ||
+       !runtime_stop_register_exec(code,4096)) return 0;
+    runtime_stop_publish_code();
+    PVOID veh=AddVectoredExceptionHandler(1,handler);
+    if(!veh || !runtime_stop_begin_mutation()) return 0;
+    HANDLE thread=CreateThread(NULL,0,worker,NULL,0,NULL);
+    if(!thread || WaitForSingleObject(ready,2000)!=WAIT_OBJECT_0) return 0;
+    /* Mutation lease must defer arming and leave the spin running. */
+    if(runtime_stop_request_terminal() || runtime_guest_stop_requested() ||
+       WaitForSingleObject(thread,20)!=WAIT_TIMEOUT) return 0;
+    runtime_stop_end_mutation();
+    if(!runtime_stop_request_terminal() || runtime_stop_begin_mutation() ||
+       WaitForSingleObject(thread,5000)!=WAIT_OBJECT_0) return 0;
+    DWORD exit_code=1;
+    if(!GetExitCodeThread(thread,&exit_code) || exit_code || !returned || !inside) return 0;
+    /* The HLE caller's host lock must have been released by its own frame. */
+    if(!TryEnterCriticalSection(&host_lock)) return 0;
+    LeaveCriticalSection(&host_lock);
+    CloseHandle(thread); CloseHandle(ready);
+    if(!RemoveVectoredExceptionHandler(veh) || !VirtualFree(code,0,MEM_RELEASE) ||
+       !runtime_stop_reset_quiescent()) return 0;
+    return 1;
+}
+int main(void) {
+    InitializeCriticalSection(&host_lock);
+    if(!run_case(0) || !run_case(1)) {
+        fputs("NX stop test failed\n",stderr);
+        return 1;
+    }
+    DeleteCriticalSection(&host_lock);
+    puts("NX stop: spin exit, host lock, mutation gate and second session passed");
+    return 0;
+}

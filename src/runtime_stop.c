@@ -123,6 +123,11 @@ int runtime_stop_handle_execute_fault(void *exception_info) {
         if(pc>=ranges[i].begin && pc<ranges[i].end) { own=1; break; }
     }
     if(!own) return 0;
+    /* An unrelated execute fault on a still-executable page is not a stop. */
+    MEMORY_BASIC_INFORMATION page;
+    if(!VirtualQuery((void*)pc,&page,sizeof(page)) || page.State!=MEM_COMMIT) return -1;
+    DWORD access=page.Protect&0xff;
+    if(access!=PAGE_READONLY && access!=PAGE_READWRITE && access!=PAGE_WRITECOPY) return -1;
     if(runtime_fault_recover) return -1;
     unsigned long long *target=runtime_guest_callback_target();
     if(!target) target=gow3_probe_main_boundary();
