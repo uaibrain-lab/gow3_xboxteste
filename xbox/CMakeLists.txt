@@ -5,6 +5,10 @@ option(GOW3_LINK_RENDERER "Connect the existing renderer to the UWP loader" ON)
 option(GOW3_EMBEDDED_HOST "Build an engine for an existing UWP host" OFF)
 option(GOW3_EMBEDDED_DLL "Isolate the embedded engine's native symbols in a packaged DLL" OFF)
 option(GOW3_EXPERIMENTAL_NX_STOP "Enable unvalidated guest execute-fault stop candidate" OFF)
+option(GOW3_LINK_ONLY_VALIDATION "Compile/link actual embedded DLL without deployment assets" OFF)
+if(GOW3_LINK_ONLY_VALIDATION AND NOT GOW3_EMBEDDED_DLL)
+  message(FATAL_ERROR "Link-only validation requires the embedded DLL")
+endif()
 if(GOW3_EMBEDDED_DLL AND NOT GOW3_EMBEDDED_HOST)
   message(FATAL_ERROR "GOW3_EMBEDDED_DLL requires GOW3_EMBEDDED_HOST")
 endif()
@@ -111,6 +115,7 @@ if(GOW3_BUILD_GRAPHICS)
     target_link_libraries(gow3_uwp PRIVATE spartanportgpu gow3_atrac9 PkgConfig::SDL3 PkgConfig::FFMPEG xaudio2)
     target_compile_definitions(spartanportgpu PRIVATE VK_USE_PLATFORM_WIN32_KHR)
   endif()
+  if(NOT GOW3_LINK_ONLY_VALIDATION)
   # Dozen comes from the Mesa fork's UWP build (a local checkout, or its release on GitHub), dxil.dll from DXC.
   set(GOW3_DOZEN_DLL "${GOW3_MESA_ROOT}/build/dozen-uwp/src/microsoft/vulkan/vulkan_dzn.dll" CACHE FILEPATH "Dozen built for UWP")
   set(GOW3_MESA_LICENSE "${GOW3_MESA_ROOT}/mesa/licenses/MIT" CACHE FILEPATH "Mesa's MIT license")
@@ -144,7 +149,9 @@ if(GOW3_BUILD_GRAPHICS)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_DOZEN_DLL}" "${GOW3_LAYOUT}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GOW3_DXC_ROOT}/bin/x64/dxil.dll" "${GOW3_LAYOUT}"
     ${GOW3_LICENSE_COMMANDS})
+  endif()
 endif()
+if(NOT GOW3_LINK_ONLY_VALIDATION)
 if(GOW3_EMBEDDED_HOST)
   # Stage only runtime dependencies and corresponding attribution. Never stage
   # an engine executable, static archive, standalone manifest or game content.
@@ -172,3 +179,5 @@ add_custom_command(TARGET gow3_uwp POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_LIST_DIR}/AppxManifest.xml" "${GOW3_LAYOUT}")
 
 endif()
+
+endif() # NOT GOW3_LINK_ONLY_VALIDATION
