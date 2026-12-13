@@ -112,8 +112,9 @@ static int uwp_swap_eviction_error(const char *what,UwpPage *page) {
 }
 static int uwp_swap_unmap_view(UwpPage *page) {
     UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
+    DWORD old[4]; unsigned changed=0;
     if(physical->frame) {
-        DWORD old[4]; unsigned changed=0,mask=0;
+        unsigned mask=0;
         for(unsigned i=0;i<4;++i) if((page->view_mask&(1u<<i)) && (page->protection[i]&PROT_WRITE))
             mask|=1u<<i;
         if(!uwp_swap_try_freeze(page,mask,old,&changed))
@@ -129,11 +130,19 @@ static int uwp_swap_unmap_view(UwpPage *page) {
         }
         physical->hash=hash; physical->hash_valid=1;
     }
-    for(unsigned i=0;i<4;++i) if(page->view_mask&(1u<<i))
-        if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)(page->address+i*4096),MEM_PRESERVE_PLACEHOLDER))
-            uwp_fail("swap view release",page->address);
-    if(page->view_mask) --uwp_swap_views;
-    page->view_mask=0;
+    for(unsigned i=0;i<4;++i) if(page->view_mask&(1u<<i)) {
+        const unsigned bit=1u<<i;
+        if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)(page->address+i*4096),MEM_PRESERVE_PLACEHOLDER)) {
+            /* Earlier successful removals are already recorded. Retain the
+             * authoritative resident frame and restore surviving views.
+             * A later access can recreate each missing view from that frame. */
+            physical->hash_valid=0;
+            uwp_swap_restore_protection(page,changed&page->view_mask,old);
+            return uwp_swap_eviction_error("view release failed",page);
+        }
+        page->view_mask&=~bit;
+        if(!page->view_mask) { --uwp_swap_views; page->kind=4; }
+    }
     if(physical->frame) {
         uwp_swap_frames[physical->frame-1]=0;
         --uwp_swap_frame_count; physical->frame=0;
@@ -270,8 +279,14 @@ static uint64_t uwp_swap_page_out_locked(uint64_t bytes,UwpPage *exclude,int inc
             break;
         }
         physical->hash=hash; physical->hash_valid=1;
-        if(!VirtualFree((void *)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
-            uwp_fail("swap private page release",page->address);
+        if(!VirtualFree((void *)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) {
+            /* The original mapping still owns its bytes. Do not publish a
+             * swap-only page or discard the previous protection on failure. */
+            physical->hash_valid=0;
+            uwp_swap_restore_protection(page,changed,old);
+            uwp_swap_eviction_error("private page release failed",page);
+            break;
+        }
         page->placed=0;
         page->kind=4;
         page->committed=0;

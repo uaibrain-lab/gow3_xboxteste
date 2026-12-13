@@ -223,13 +223,18 @@ static int uwp_promote(UwpPhysical *physical,uint64_t offset) {
     DWORD old;
     if(owner) {
         if(owner->kind==3||owner->kind==4) {
-            if(!uwp_swap_unmap_view(owner)) uwp_fail("required swap promotion",owner->address);
-            if(!uwp_swap_transfer(owner->physical,alias,0)) uwp_fail("promoted page read",owner->address);
+            /* When the eviction/verification fails, the original page
+             * remains represented by its resident frame or disk backing.
+             * Do not publish the new section until the data is verified. */
+            if(!uwp_swap_unmap_view(owner) ||
+               !uwp_swap_transfer(owner->physical,alias,0)) {
+                UnmapViewOfFile(alias); CloseHandle(section); return -1;
+            }
             if(physical->hash_valid) {
                 ++uwp_swap_hash_checks;
                 if(uwp_swap_hash(alias)!=physical->hash) {
                     ++uwp_swap_hash_errors;
-                    uwp_fail("promoted page integrity",owner->address);
+                    UnmapViewOfFile(alias); CloseHandle(section); return -1;
                 }
             }
         } else {
