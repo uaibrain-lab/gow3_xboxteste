@@ -7,6 +7,18 @@ static UwpPhysical *uwp_physical;
 static UwpPage *uwp_pages;
 static size_t uwp_count,uwp_capacity;
 static SRWLOCK uwp_commit_lock=SRWLOCK_INIT;
+/* Faults in a host-side pager operation must not recursively acquire
+ * this non-recursive SRW lock or abandon its owner via a guest jump. */
+static _Thread_local int uwp_commit_owned;
+static void uwp_commit_acquire(void) {
+    AcquireSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_owned=1;
+}
+static void uwp_commit_release(void) {
+    uwp_commit_owned=0;
+    ReleaseSRWLockExclusive(&uwp_commit_lock);
+}
+int runtime_memory_pager_fault_unsafe(void) { return uwp_commit_owned; }
 static uint64_t uwp_faults,uwp_aliases,uwp_snapshots,uwp_moves;
 static void uwp_fail(const char *what,uintptr_t address);
 static UwpPage *uwp_page(uintptr_t address);
@@ -128,11 +140,12 @@ static int uwp_commit(UwpPage *page) {
     return 1;
 }
 int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest_code) {
+    if(uwp_commit_owned) return -1;
     read_lock();
 #ifdef GOW3_EMBEDDED_HOST
     if(access==8 && runtime_stop_exec_revoked()) { read_unlock(); return 0; }
 #endif
-    AcquireSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_acquire();
     UwpPage *page=uwp_page(address);
     int handled=0;
     if(page && page->mapped && (page->kind==1||page->kind==3||page->kind==4)) {
@@ -160,7 +173,7 @@ int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest
             }
         }
     }
-    ReleaseSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_release();
     read_unlock();
     return handled;
 }
@@ -281,7 +294,7 @@ extern uint64_t runtime_disabled_optimizations;
 // under the commit lock, and page by page the Series X kept guest threads waiting on that lock for
 // hundreds of milliseconds per stall (toggle bit 62: page by page, as before).
 static int host_protect(uintptr_t address,uint64_t size,int prot) {
-    AcquireSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_acquire();
     int result=0;
     const int page_by_page=(int)((__atomic_load_n(&runtime_disabled_optimizations,__ATOMIC_RELAXED)>>62)&1);
     const uintptr_t last=(address+size+4095)&~(uintptr_t)4095;
@@ -299,7 +312,7 @@ static int host_protect(uintptr_t address,uint64_t size,int prot) {
         for(uintptr_t sub=at;sub<end;sub+=4096) page->protection[(sub-page->address)/4096]=prot;
         at=end;
     }
-    ReleaseSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_release();
     return result;
 }
 static void host_discard(uint64_t offset,uint64_t size) {
@@ -314,7 +327,7 @@ static void host_discard(uint64_t offset,uint64_t size) {
     }
 }
 static int uwp_backing_write(uintptr_t address,const void *source,uint64_t size) {
-    AcquireSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_acquire();
     int result=1;
     while(size) {
         UwpPage *page=uwp_page(address);
@@ -346,14 +359,14 @@ static int uwp_backing_write(uintptr_t address,const void *source,uint64_t size)
         }
         address+=n; source=(const unsigned char *)source+n; size-=n;
     }
-    ReleaseSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_release();
     return result;
 }
 /* The memory report (LocalState\memory.txt, main.cpp): game pages in bytes, out[0] committed private
  * (out[1] of those pinned by game code), out[2] shared through a section, out[3] swap views, out[4]
  * swapped out, out[5] reserved. */
 void runtime_memory_breakdown(uint64_t out[6]) {
-    read_lock(); AcquireSRWLockExclusive(&uwp_commit_lock);
+    read_lock(); uwp_commit_acquire();
     memset(out,0,6*sizeof(*out));
     for(size_t i=0;i<uwp_count;++i) {
         const UwpPage *page=&uwp_pages[i];
@@ -365,7 +378,7 @@ void runtime_memory_breakdown(uint64_t out[6]) {
         else if(page->kind==3) out[3]+=PAGE;
         else if(page->kind==4) out[4]+=PAGE;
     }
-    ReleaseSRWLockExclusive(&uwp_commit_lock); read_unlock();
+    uwp_commit_release(); read_unlock();
 }
 static void uwp_memory_report(void) {
     uwp_swap_report();

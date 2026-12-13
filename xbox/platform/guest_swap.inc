@@ -283,15 +283,15 @@ static uint64_t uwp_swap_page_out_locked(uint64_t bytes,UwpPage *exclude,int inc
 }
 static uint64_t uwp_swap_reclaim(uint64_t bytes,int include_views) {
     read_lock();
-    AcquireSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_acquire();
     uint64_t result=uwp_swap_page_out_locked(bytes,NULL,include_views);
-    ReleaseSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_release();
     read_unlock();
     return result;
 }
 uint64_t runtime_memory_page_out(uint64_t bytes) { return uwp_swap_reclaim(bytes,1); }
 static void uwp_swap_report(void) {
-    read_lock(); AcquireSRWLockExclusive(&uwp_commit_lock);
+    read_lock(); uwp_commit_acquire();
     uint64_t resident=0,pinned=0;
     for(size_t i=0;i<uwp_count;++i) {
         const UwpPage *page=&uwp_pages[i];
@@ -301,7 +301,7 @@ static void uwp_swap_report(void) {
     }
     uint64_t out=uwp_swap_out,in=uwp_swap_in,disk=uwp_swap_disk_pages,views=uwp_swap_views;
     uint64_t checks=uwp_swap_hash_checks,errors=uwp_swap_hash_errors,evictions=uwp_swap_view_evictions;
-    ReleaseSRWLockExclusive(&uwp_commit_lock); read_unlock();
+    uwp_commit_release(); read_unlock();
     const char *profile=getenv("SPARTAN_IO_STATS");
     if(!out&&!(profile&&*profile=='1')) return;
     printf("UWP swap: out=%" PRIu64 " in=%" PRIu64 " disk=%" PRIu64 " views=%" PRIu64

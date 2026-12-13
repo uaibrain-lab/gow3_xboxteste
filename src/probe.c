@@ -396,6 +396,9 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     }
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
 #ifdef GOW3_UWP
+        /* A nested host fault inside the commit owner cannot be resolved
+         * by either the pager or the GPU tracker on this thread. */
+        if(runtime_memory_pager_fault_unsafe()) return EXCEPTION_CONTINUE_SEARCH;
         /* A reserved UWP page must exist before GPU tracking can resolve its access.
          * Otherwise a successful GPU write-fault handler retries the untouched page. */
         uintptr_t fault_pc=(uintptr_t)info->ContextRecord->Rip;

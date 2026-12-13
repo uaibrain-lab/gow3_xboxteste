@@ -974,7 +974,7 @@ int runtime_memory_release_guest_windows_quiescent(void) {
         return 0;
     }
     write_lock();
-    AcquireSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_acquire();
     int ok=!hook_map&&!hook_unmap&&!hook_invalidate&&!pending_count;
     if(ok) ok=uwp_release_windows();
     if(ok) {
@@ -984,7 +984,7 @@ int runtime_memory_release_guest_windows_quiescent(void) {
         memset(flex_bitmap,0,sizeof(flex_bitmap));
         live_bytes=flexible_bytes=0;
     }
-    ReleaseSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_release();
     write_unlock();
     pthread_mutex_unlock(&uwp_pager_lock);
     return ok;
@@ -997,7 +997,7 @@ int runtime_memory_release_guest_windows_quiescent(void) {
 int runtime_memory_reset_guest_windows_quiescent(void) {
     pthread_mutex_lock(&uwp_pager_lock);
     write_lock();
-    AcquireSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_acquire();
     int ok=uwp_windows_state==UWP_WINDOWS_RELEASED &&
            uwp_pager_closed && !uwp_swap_started &&
            !uwp_physical && !uwp_pages && !uwp_count && !uwp_capacity &&
@@ -1017,7 +1017,7 @@ int runtime_memory_reset_guest_windows_quiescent(void) {
         __atomic_store_n(&uwp_pager_stop,0,__ATOMIC_RELEASE);
         uwp_pager_closed=0;
     }
-    ReleaseSRWLockExclusive(&uwp_commit_lock);
+    uwp_commit_release();
     write_unlock();
     pthread_mutex_unlock(&uwp_pager_lock);
     return ok;
@@ -1095,7 +1095,7 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
 #if defined(GOW3_UWP) && defined(GOW3_EMBEDDED_HOST)
 /* A pager failure may occur in an HLE memory operation with an outer
  * recursive lock. Never abandon that operation by jumping to guest entry. */
-int runtime_memory_fault_boundary_safe(void) { return !exclusive_depth && !shared_depth; }
+int runtime_memory_fault_boundary_safe(void) { return !exclusive_depth && !shared_depth && !uwp_commit_owned; }
 void runtime_memory_stop_lock(void) { write_lock(); }
 void runtime_memory_stop_unlock(void) { write_unlock(); }
 int runtime_memory_collect_exec_locked(int (*append)(void*,size_t)) {
