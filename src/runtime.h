@@ -80,6 +80,7 @@ __attribute__((noreturn)) void runtime_guest_process_exit(int status);
 void gow3_probe_exit_main(int status);
 /* Explicit exit of a guest-created thread; returns only outside its armed entry boundary. */
 void runtime_thread_exit_guest_current(void *value);
+unsigned long long *runtime_thread_entry_boundary(void);
 /* First explicit guest process exit status, recorded until successful rearm. */
 int runtime_guest_exit_status(int *status);
 void runtime_guest_stop_clear_quiescent(void);

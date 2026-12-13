@@ -1,10 +1,44 @@
 /* Narrow, explicit PS4 libc contracts. No automatic success stubs. */
 #define _CRT_RAND_S
 #include "runtime.h"
+#include "guest_boundary.h"
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef GOW3_EMBEDDED_HOST
 static int guest_stop_requested;
+static _Thread_local Gow3GuestBoundary *callback_boundary;
+void runtime_guest_callback_push(Gow3GuestBoundary *boundary) {
+    boundary->previous=callback_boundary;
+    callback_boundary=boundary;
+}
+void runtime_guest_callback_pop(Gow3GuestBoundary *boundary) {
+    if (callback_boundary!=boundary) abort();
+    callback_boundary=boundary->previous;
+}
+unsigned long long *runtime_guest_callback_target(void) {
+    return callback_boundary ? callback_boundary->jump : NULL;
+}
+void runtime_guest_callback_exit(void) {
+    if (callback_boundary) spartanport_longjmp(callback_boundary->jump,1);
+}
+int runtime_guest_call_void0(GuestCallback fn) {
+    if (runtime_guest_stop_requested()) return 0;
+    Gow3GuestBoundary b;
+    runtime_guest_callback_push(&b);
+    if (spartanport_setjmp(b.jump)) { runtime_guest_callback_pop(&b); return 0; }
+    fn();
+    runtime_guest_callback_pop(&b);
+    return 1;
+}
+int runtime_guest_call_void1(void (ABI *fn)(void *),void *arg) {
+    if (runtime_guest_stop_requested()) return 0;
+    Gow3GuestBoundary b;
+    runtime_guest_callback_push(&b);
+    if (spartanport_setjmp(b.jump)) { runtime_guest_callback_pop(&b); return 0; }
+    fn(arg);
+    runtime_guest_callback_pop(&b);
+    return 1;
+}
 static int guest_exit_status_set, guest_exit_status_value;
 /* 0 empty, 1 publishing, 2 published. The first process exit wins. */
 static void remember_guest_exit(int status) {
@@ -40,6 +74,7 @@ void runtime_guest_stop_clear_quiescent(void) {
 __attribute__((noreturn)) void runtime_guest_process_exit(int status) {
     remember_guest_exit(status);
     runtime_request_guest_stop();
+    runtime_guest_callback_exit();
     gow3_probe_exit_main(status);
     runtime_thread_exit_guest_current((void*)(intptr_t)status);
     fputs("STOP: guest process exit outside a supported native entry boundary\n",stderr);
@@ -194,8 +229,14 @@ void runtime_finalize(void *dso) {
 #ifdef GOW3_EMBEDDED_HOST
         if (runtime_guest_stop_requested()) return;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+        if (handler.with_arg) {
+            if (!runtime_guest_call_void1(handler.callback.with_arg,handler.argument)) return;
+        } else if (!runtime_guest_call_void0(handler.callback.plain)) return;
+#else
         if (handler.with_arg) handler.callback.with_arg(handler.argument);
         else handler.callback.plain();
+#endif
     }
 }
 #ifdef GOW3_UWP

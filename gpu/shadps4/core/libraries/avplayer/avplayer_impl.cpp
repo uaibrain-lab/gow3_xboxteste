@@ -4,6 +4,7 @@
 #include "core/libraries/avplayer/avplayer_common.h"
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_impl.h"
+#include "../../../../../src/guest_boundary.h"
 
 namespace Libraries::AvPlayer {
 
@@ -14,8 +15,12 @@ void* PS4_SYSV_ABI AvPlayer::Allocate(void* handle, u32 alignment, u32 size) {
 #ifdef GOW3_EMBEDDED_HOST
     if (AvOrphanCleanupScope::Active()) return nullptr;
     AvGuestCallbackScope guest_callback;
-#endif
+    void* result=nullptr;
+    Gow3Guest::Call(result,allocate,ptr,alignment,size);
+    return result;
+#else
     return allocate(ptr, alignment, size);
+#endif
 }
 
 void PS4_SYSV_ABI AvPlayer::Deallocate(void* handle, void* memory) {
@@ -25,8 +30,11 @@ void PS4_SYSV_ABI AvPlayer::Deallocate(void* handle, void* memory) {
 #ifdef GOW3_EMBEDDED_HOST
     if (AvOrphanCleanupScope::Active()) return;
     AvGuestCallbackScope guest_callback;
-#endif
+    Gow3Guest::CallVoid(deallocate,ptr,memory);
+    return;
+#else
     return deallocate(ptr, memory);
+#endif
 }
 
 void* PS4_SYSV_ABI AvPlayer::AllocateTexture(void* handle, u32 alignment, u32 size) {
@@ -36,8 +44,12 @@ void* PS4_SYSV_ABI AvPlayer::AllocateTexture(void* handle, u32 alignment, u32 si
 #ifdef GOW3_EMBEDDED_HOST
     if (AvOrphanCleanupScope::Active()) return nullptr;
     AvGuestCallbackScope guest_callback;
-#endif
+    void* result=nullptr;
+    Gow3Guest::Call(result,allocate,ptr,alignment,size);
+    return result;
+#else
     return allocate(ptr, alignment, size);
+#endif
 }
 
 void PS4_SYSV_ABI AvPlayer::DeallocateTexture(void* handle, void* memory) {
@@ -47,8 +59,11 @@ void PS4_SYSV_ABI AvPlayer::DeallocateTexture(void* handle, void* memory) {
 #ifdef GOW3_EMBEDDED_HOST
     if (AvOrphanCleanupScope::Active()) return;
     AvGuestCallbackScope guest_callback;
-#endif
+    Gow3Guest::CallVoid(deallocate,ptr,memory);
+    return;
+#else
     return deallocate(ptr, memory);
+#endif
 }
 
 int PS4_SYSV_ABI AvPlayer::OpenFile(void* handle, const char* filename) {
@@ -60,8 +75,12 @@ int PS4_SYSV_ABI AvPlayer::OpenFile(void* handle, const char* filename) {
 #ifdef GOW3_EMBEDDED_HOST
     if (AvOrphanCleanupScope::Active()) return -1;
     AvGuestCallbackScope guest_callback;
-#endif
+    int result=-1;
+    Gow3Guest::Call(result,open,ptr,filename);
+    return result;
+#else
     return open(ptr, filename);
+#endif
 }
 
 int PS4_SYSV_ABI AvPlayer::CloseFile(void* handle) {
@@ -73,8 +92,12 @@ int PS4_SYSV_ABI AvPlayer::CloseFile(void* handle) {
 #ifdef GOW3_EMBEDDED_HOST
     if (AvOrphanCleanupScope::Active()) return 0;
     AvGuestCallbackScope guest_callback;
-#endif
+    int result=0;
+    Gow3Guest::Call(result,close,ptr);
+    return result;
+#else
     return close(ptr);
+#endif
 }
 
 int PS4_SYSV_ABI AvPlayer::ReadOffsetFile(void* handle, u8* buffer, u64 position, u32 length) {
@@ -86,8 +109,12 @@ int PS4_SYSV_ABI AvPlayer::ReadOffsetFile(void* handle, u8* buffer, u64 position
 #ifdef GOW3_EMBEDDED_HOST
     if (AvOrphanCleanupScope::Active()) return -1;
     AvGuestCallbackScope guest_callback;
-#endif
+    int result=-1;
+    Gow3Guest::Call(result,read_offset,ptr,buffer,position,length);
+    return result;
+#else
     return read_offset(ptr, buffer, position, length);
+#endif
 }
 
 u64 PS4_SYSV_ABI AvPlayer::SizeFile(void* handle) {
@@ -99,8 +126,12 @@ u64 PS4_SYSV_ABI AvPlayer::SizeFile(void* handle) {
 #ifdef GOW3_EMBEDDED_HOST
     if (AvOrphanCleanupScope::Active()) return 0;
     AvGuestCallbackScope guest_callback;
-#endif
+    u64 result=0;
+    Gow3Guest::Call(result,size,ptr);
+    return result;
+#else
     return size(ptr);
+#endif
 }
 
 AvPlayerInitData AvPlayer::StubInitData(const AvPlayerInitData& data) {

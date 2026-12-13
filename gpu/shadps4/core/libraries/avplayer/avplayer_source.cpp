@@ -280,7 +280,11 @@ bool AvPlayerSource::Start() {
         const auto height = Common::AlignUp<u32>(m_video_codec_context->height, 16);
         const auto size = (pitch * height * 3) / 2;
         for (u64 index = 0; index < m_max_num_video_framebuffers; ++index) {
-            m_video_buffers.Push(GuestBuffer(m_memory_replacement, 0x100, size, true));
+            GuestBuffer buffer(m_memory_replacement, 0x100, size, true);
+#ifdef GOW3_EMBEDDED_HOST
+            if (!buffer.GetBuffer()) return false;
+#endif
+            m_video_buffers.Push(std::move(buffer));
         }
     }
     if (m_audio_stream_index) {
@@ -308,7 +312,11 @@ bool AvPlayerSource::Start() {
         constexpr size_t max_sample_size = sizeof(s32);
         const auto size = max_channels * max_sample_size * 1024;
         for (u64 index = 0; index < (m_max_num_video_framebuffers * 2); ++index) {
-            m_audio_buffers.Push(GuestBuffer(m_memory_replacement, 0x10, size, false));
+            GuestBuffer buffer(m_memory_replacement, 0x10, size, false);
+#ifdef GOW3_EMBEDDED_HOST
+            if (!buffer.GetBuffer()) return false;
+#endif
+            m_audio_buffers.Push(std::move(buffer));
         }
     }
 #ifdef GOW3_EMBEDDED_HOST

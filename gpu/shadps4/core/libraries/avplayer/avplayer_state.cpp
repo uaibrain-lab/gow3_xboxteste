@@ -6,6 +6,7 @@
 #include "common/thread.h"
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_state.h"
+#include "../../../../../src/guest_boundary.h"
 #include "core/libraries/kernel/process.h"
 
 #include <magic_enum/magic_enum.hpp>
@@ -98,8 +99,10 @@ void AvPlayerState::DefaultEventCallback(void* opaque, AvPlayerEvents event_id, 
 #ifdef GOW3_EMBEDDED_HOST
         if (runtime_guest_stop_requested()) return;
         AvGuestCallbackScope guest_callback;
-#endif
+        Gow3Guest::CallVoid(callback,ptr,event_id,static_cast<s32>(0),event_data);
+#else
         callback(ptr, event_id, 0, event_data);
+#endif
     }
 }
 

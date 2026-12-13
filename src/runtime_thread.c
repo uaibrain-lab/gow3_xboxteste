@@ -7,6 +7,7 @@
  * the same 9-byte instruction with another displacement. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "guest_boundary.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -779,6 +780,10 @@ static ABI int32_t thread_detach(GuestThread *t) {
 #endif
 }
 #ifdef GOW3_EMBEDDED_HOST
+unsigned long long *runtime_thread_entry_boundary(void) {
+    GuestThread *t=current;
+    return t && !t->host_owned && t->exit_boundary_armed ? t->exit_jump : NULL;
+}
 void runtime_thread_exit_guest_current(void *value) {
     GuestThread *t=current;
     if (!t || t->host_owned || !t->exit_boundary_armed) return;
@@ -788,6 +793,13 @@ void runtime_thread_exit_guest_current(void *value) {
 #endif
 static ABI __attribute__((noreturn)) void thread_exit(void *value) {
 #ifdef GOW3_EMBEDDED_HOST
+    // A nested callback must return through its own HLE owner, not skip
+    // that owner's stack and locks. Escalate callback pthread_exit to terminal
+    // process stop; the outer guest entry will be drained separately.
+    if (runtime_guest_callback_target()) {
+        runtime_request_guest_stop();
+        runtime_guest_callback_exit();
+    }
     runtime_thread_exit_guest_current(value);
     /* Main is the only host-owned thread with an explicit native entry
      * boundary; callback threads must never jump through their owner. */

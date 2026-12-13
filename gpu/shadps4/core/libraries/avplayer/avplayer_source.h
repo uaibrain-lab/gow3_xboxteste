@@ -52,7 +52,9 @@ public:
           m_data(is_texture ? AllocateTexture(memory_replacement, align, size)
                             : Allocate(memory_replacement, align, size)),
           m_size(size), m_is_texture(is_texture) {
+#ifndef GOW3_EMBEDDED_HOST
         ASSERT_MSG(m_data, "Could not allocate frame buffer.");
+#endif
     }
 
     ~GuestBuffer() {

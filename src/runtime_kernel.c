@@ -3,6 +3,7 @@
  * use FreeBSD numbering; host errno values never reach the guest directly. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "guest_boundary.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -322,7 +323,14 @@ static ABI int32_t thread_once(int32_t *once,void (ABI *routine)(void)) {
                 return ERR(85);
             }
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+            if (!runtime_guest_call_void0(routine)) {
+                __atomic_store_n(once,0,__ATOMIC_RELEASE);
+                return ERR(85);
+            }
+#else
             routine();
+#endif
             __atomic_store_n(once,1,__ATOMIC_RELEASE);
             return 0;
         }
@@ -397,7 +405,14 @@ void runtime_thread_keys_cleanup(void) {
             }
 #endif
             key_values[i]=NULL; any=1;
+#ifdef GOW3_EMBEDDED_HOST
+            if (!runtime_guest_call_void1(destructor,value)) {
+                runtime_thread_clear_key_values_current();
+                return;
+            }
+#else
             destructor(value);
+#endif
         }
         if (!any) break;
     }
