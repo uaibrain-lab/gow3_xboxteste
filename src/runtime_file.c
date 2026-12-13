@@ -56,6 +56,11 @@ static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
 static uint64_t bytes_read;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+#ifdef GOW3_EMBEDDED_HOST
+/* One operation at a time per guest descriptor, not a global I/O lock.
+ * Close cannot recycle the CRT handle while an operation is in flight. */
+static SRWLOCK fd_operation[MAX_FILES];
+#endif
 #ifdef GOW3_UWP
 /* A failed durable close cannot be retroactively reported as clean shutdown. */
 static int durable_close_failed;
@@ -355,7 +360,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
 #endif
     return r;
 }
-static int64_t do_close(int fd) {
+static int64_t fd_close_serialized(int fd) {
     if (fd>=0 && fd<3) return 0;
     pthread_mutex_lock(&lock);
     File *f=get(fd);
@@ -561,7 +566,7 @@ static ssize_t read_retrying(int fd,int h,void *buffer,uint64_t size,int64_t off
     if (!total && error) { errno=error; return -1; }
     return (ssize_t)total;
 }
-static int64_t do_read(int fd,void *buffer,uint64_t size) {
+static int64_t fd_read_serialized(int fd,void *buffer,uint64_t size) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     const uint64_t start=io_now();
@@ -575,7 +580,7 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
-static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
+static int64_t fd_pread_serialized(int fd,void *buffer,uint64_t size,int64_t offset) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     const uint64_t start=io_now();
@@ -602,7 +607,7 @@ static int64_t do_write_impl(int fd,const void *buffer,uint64_t size) {
     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
     return n;
 }
-static int64_t do_write(int fd,const void *buffer,uint64_t size) {
+static int64_t fd_write_serialized(int fd,const void *buffer,uint64_t size) {
 #ifdef GOW3_EMBEDDED_HOST
     /* A concurrent close must not make an in-flight write invisible. */
     if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
@@ -624,7 +629,7 @@ static int64_t do_pwrite_impl(int fd,const void *buffer,uint64_t size,int64_t of
     n=pwrite(h,buffer,size,offset);
     return n<0 ? -errno : n;
 }
-static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
+static int64_t fd_pwrite_serialized(int fd,const void *buffer,uint64_t size,int64_t offset) {
 #ifdef GOW3_EMBEDDED_HOST
     /* A concurrent close must not make an in-flight write invisible. */
     if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
@@ -635,7 +640,7 @@ static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset)
 #endif
     return r;
 }
-static int64_t do_lseek(int fd,int64_t offset,int whence) {
+static int64_t fd_lseek_serialized(int fd,int64_t offset,int whence) {
     File *f=get(fd);
     if (!f) return -EBADF;
     if (whence<0 || whence>2) return -EINVAL;
@@ -647,7 +652,7 @@ static int64_t do_lseek(int fd,int64_t offset,int whence) {
     int64_t r=host_lseek(f->host,offset,whence);
     return r<0 ? -errno : r;
 }
-static int64_t do_fstat(int fd,GuestStat *out) {
+static int64_t fd_fstat_serialized(int fd,GuestStat *out) {
     int h=host_fd(fd);
     HostStat s;
 #ifdef _WIN32
@@ -673,7 +678,7 @@ static int64_t do_stat(const char *guest,GuestStat *out) {
     if (host_stat(path,&s)) return -errno;
     convert_stat(&s,out); return 0;
 }
-static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
+static int64_t fd_getdents_serialized(int fd,char *buffer,uint64_t size,int64_t *basep) {
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     int64_t result=0;
@@ -752,7 +757,7 @@ static int64_t do_ftruncate_impl(int fd,int64_t length) {
     return ftruncate(h,length) ? -errno : 0;
 #endif
 }
-static int64_t do_ftruncate(int fd,int64_t length) {
+static int64_t fd_ftruncate_serialized(int fd,int64_t length) {
 #ifdef GOW3_EMBEDDED_HOST
     /* A concurrent close must not make an in-flight write invisible. */
     if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
@@ -788,7 +793,7 @@ static int64_t do_truncate(const char *guest,int64_t length) {
 #endif
     return r;
 }
-static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+static int64_t fd_fsync_serialized(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));
@@ -800,6 +805,124 @@ static int64_t do_access(const char *guest,int mode) {
 #endif
 }
 
+#ifdef GOW3_EMBEDDED_HOST
+static int fd_operation_enter(int fd) {
+    if(fd<0 || fd>=MAX_FILES) return 0;
+    if(fd<3) return 1;
+    AcquireSRWLockExclusive(&fd_operation[fd]);
+    /* Synchronize against do_open's publication. No global lock is held
+     * during disk I/O or guest-buffer access. The per-FD lock prevents
+     * close/reuse until this operation completes. */
+    pthread_mutex_lock(&lock);
+    int used=files[fd].used;
+    pthread_mutex_unlock(&lock);
+    if(!used) ReleaseSRWLockExclusive(&fd_operation[fd]);
+    return used;
+}
+static void fd_operation_leave(int fd) {
+    if(fd>=3) ReleaseSRWLockExclusive(&fd_operation[fd]);
+}
+#endif
+static int64_t do_close(int fd) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_close_serialized(fd);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_read(int fd,void *buffer,uint64_t size) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_read_serialized(fd,buffer,size);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_pread_serialized(fd,buffer,size,offset);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_write(int fd,const void *buffer,uint64_t size) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_write_serialized(fd,buffer,size);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_pwrite_serialized(fd,buffer,size,offset);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_lseek(int fd,int64_t offset,int whence) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_lseek_serialized(fd,offset,whence);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_fstat(int fd,GuestStat *out) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_fstat_serialized(fd,out);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_getdents_serialized(fd,buffer,size,basep);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_ftruncate(int fd,int64_t length) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_ftruncate_serialized(fd,length);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
+static int64_t do_fsync(int fd) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!fd_operation_enter(fd)) return -EBADF;
+#endif
+    int64_t r=fd_fsync_serialized(fd);
+#ifdef GOW3_EMBEDDED_HOST
+    fd_operation_leave(fd);
+#endif
+    return r;
+}
 /* Convention adapters: sceKernel* -> Orbis error codes, POSIX -> -1 + errno. */
 static int64_t sce(int64_t r) { return r<0 ? ERR(runtime_guest_errno((int)-r)) : r; }
 static int64_t posix(int64_t r) { if (r<0) { *runtime_errno()=runtime_guest_errno((int)-r); return -1; } return r; }
