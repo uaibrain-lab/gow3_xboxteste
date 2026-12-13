@@ -95,32 +95,74 @@ static int finish_write(FILE *f,int ok) {
     return ok;
 }
 
-/* A metadata update is a whole-file replacement. Never truncate the
- * previous valid file before the replacement is written and flushed.
- * The caller owns the save service lock and transaction admission. */
-static int replace_save_file(const char *path,const void *data,size_t size) {
 #ifdef GOW3_EMBEDDED_HOST
+/* Same-directory exclusive staging keeps replacement on the same volume.
+ * Never adopt or overwrite a leftover temporary file from another session. */
+static FILE *open_save_stage(const char *path,char temp[800]) {
     static unsigned serial;
-    char temp[800];
     int fd=-1;
     for(unsigned attempt=0;attempt<32;++attempt) {
         unsigned id=__atomic_add_fetch(&serial,1,__ATOMIC_RELAXED);
-        int n=snprintf(temp,sizeof(temp),"%s.arara-tmp-%lu-%u",path,
+        int n=snprintf(temp,800,"%s.arara-tmp-%lu-%u",path,
                        (unsigned long)GetCurrentProcessId(),id);
-        if(n<0 || (size_t)n>=sizeof(temp)) return 0;
+        if(n<0 || n>=800) return NULL;
         fd=open(temp,O_WRONLY|O_CREAT|O_EXCL|O_BINARY,0600);
         if(fd>=0) break;
-        if(errno!=EEXIST) return 0;
+        if(errno!=EEXIST) return NULL;
     }
-    if(fd<0) return 0;
+    if(fd<0) return NULL;
     FILE *f=fdopen(fd,"wb");
-    if(!f) { close(fd); remove(temp); return 0; }
-    if(!finish_write(f,fwrite(data,1,size,f)==size)) { remove(temp); return 0; }
+    if(!f) { close(fd); remove(temp); }
+    return f;
+}
+static int commit_save_stage(FILE *f,const char *temp,const char *path,int ok) {
+    if(!finish_write(f,ok)) { remove(temp); return 0; }
     if(!MoveFileExA(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
         remove(temp);
         return 0;
     }
     return 1;
+}
+/* Preserve the entire previous blob, including bytes outside the configured
+ * logical length. Copy in bounded blocks, patch only the requested range,
+ * then flush and publish. No partial in-place update on I/O failure. */
+static int replace_memory_range(const char *path,const void *data,uint64_t size,uint64_t offset) {
+    if(!size) return 1;
+    FILE *source=fopen(path,"rb");
+    if(!source) return 0;
+    char temp[800];
+    FILE *stage=open_save_stage(path,temp);
+    if(!stage) { fclose(source); return 0; }
+    unsigned char *block=malloc(64u*1024u);
+    uint64_t position=0;
+    int ok=block!=NULL;
+    while(ok) {
+        size_t n=fread(block,1,64u*1024u,source);
+        if(n>UINT64_MAX-position) { ok=0; break; }
+        uint64_t end=position+n;
+        uint64_t first=position>offset ? position : offset;
+        uint64_t last=end<offset+size ? end : offset+size;
+        if(first<last) memcpy(block+(size_t)(first-position),
+                              (const unsigned char*)data+(size_t)(first-offset),
+                              (size_t)(last-first));
+        if(n && fwrite(block,1,n,stage)!=n) { ok=0; break; }
+        position=end;
+        if(n<64u*1024u) { ok=!ferror(source) && feof(source); break; }
+    }
+    free(block);
+    if(fclose(source)) ok=0;
+    if(position<offset+size || position<memory_size) ok=0;
+    return commit_save_stage(stage,temp,path,ok);
+}
+#endif
+/* A metadata update is a whole-file replacement. The caller owns
+ * the save service lock and transaction admission. */
+static int replace_save_file(const char *path,const void *data,size_t size) {
+#ifdef GOW3_EMBEDDED_HOST
+    char temp[800];
+    FILE *f=open_save_stage(path,temp);
+    if(!f) return 0;
+    return commit_save_stage(f,temp,path,fwrite(data,1,size,f)==size);
 #else
     FILE *f=fopen(path,"wb");
     return finish_write(f,f&&fwrite(data,1,size,f)==size);
@@ -492,6 +534,14 @@ static int32_t memory_io_impl(void *buffer, uint64_t size, int64_t offset, int w
     pthread_mutex_lock(&lock);
     if (!memory_size) { pthread_mutex_unlock(&lock); return ERR_MEMORY_NOT_READY; }
     if ((uint64_t)offset>memory_size || size>memory_size-(uint64_t)offset) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
+#ifdef GOW3_EMBEDDED_HOST
+    if(write) {
+        int ok=replace_memory_range(memory_path,buffer,size,(uint64_t)offset);
+        if(ok) ++memory_writes;
+        pthread_mutex_unlock(&lock);
+        return ok ? 0 : ERR_INTERNAL;
+    }
+#endif
     FILE *f=fopen(memory_path,write ? "r+b" : "rb");
     int32_t r=ERR_INTERNAL;
 #ifdef _WIN32
