@@ -823,6 +823,11 @@ extern "C" int gow3_uwp_toggle_host_exit_menu(void) {
     return embedded_run_state==EmbeddedRunState::Running ? spartanportgpu_toggle_host_exit_menu() : 0;
 }
 extern "C" int gow3_uwp_host_exit_menu_state(void) {
+    /* A guest worker can fail while the main entry is still spinning.
+     * Reuse the coordinator's existing stop-request polling path; no
+     * terminal operations on the faulting thread or the presenter. */
+    int status=0;
+    if(runtime_guest_exit_status(&status) && runtime_guest_stop_requested()) return 2;
     return spartanportgpu_host_exit_menu_state();
 }
 

@@ -77,6 +77,8 @@ void runtime_thread_close_guest_admission(void);
 int runtime_request_guest_stop(void);
 /* Atomic flag only: usable inside the terminal VM snapshot barrier. */
 void runtime_guest_stop_publish(void);
+void runtime_guest_fault_publish(int status);
+int runtime_memory_fault_boundary_safe(void);
 int runtime_guest_stop_requested(void);
 /* Explicit nonreturning guest exit only. Never called by the host's asynchronous stop request. */
 __attribute__((noreturn)) void runtime_guest_process_exit(int status);

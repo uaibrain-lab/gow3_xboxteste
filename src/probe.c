@@ -7,6 +7,7 @@
 #include <inttypes.h>
 #include "runtime.h"
 #include "runtime_stop.h"
+#include "guest_boundary.h"
 #include "cpu_check.h"
 #include "isa_rewrite.h"
 #include "orb_hook.h"
@@ -61,6 +62,40 @@ static _Thread_local spartanport_jmp_buf *bootstrap_recovery;
  * on the dedicated native loader thread can return through this boundary. */
 static _Thread_local spartanport_jmp_buf *main_exit_recovery;
 static _Thread_local int main_exit_status;
+/* Immutable exact native image segments. Unlike the NX registry this
+ * inventory is never expanded by the stop coordinator. Deliberately
+ * exclude dynamic code and generated hooks from fault recovery. */
+static struct { uintptr_t start,end; } native_fault_ranges[64];
+static size_t native_fault_count;
+static int native_fault_ready;
+static int native_fault_pc(uintptr_t pc) {
+    if(!__atomic_load_n(&native_fault_ready,__ATOMIC_ACQUIRE)) return 0;
+    for(size_t i=0;i<native_fault_count;++i)
+        if(pc>=native_fault_ranges[i].start && pc<native_fault_ranges[i].end) return 1;
+    return 0;
+}
+/* Only a checked, synchronous required-page failure in actual guest
+ * instructions can take this route. No locks, allocator, I/O or logging
+ * inside the VEH; the normal coordinator owns the rest of terminal stop. */
+static int native_required_page_failed(EXCEPTION_POINTERS *info) {
+    CONTEXT *ctx=info->ContextRecord;
+    if(!native_fault_pc((uintptr_t)ctx->Rip) ||
+       !runtime_thread_self() || runtime_fault_recover ||
+       !runtime_memory_fault_boundary_safe()) return 0;
+    unsigned long long *target=runtime_guest_callback_target();
+    if(!target) target=gow3_probe_main_boundary();
+    if(!target) target=runtime_thread_entry_boundary();
+    if(!target) return 0;
+    const NT_TIB *tib=(const NT_TIB*)NtCurrentTeb();
+    const uintptr_t lo=(uintptr_t)tib->StackLimit,hi=(uintptr_t)tib->StackBase;
+    const uintptr_t rsp=(uintptr_t)ctx->Rsp,saved=(uintptr_t)target[8];
+    if(rsp<lo || rsp>=hi || saved<rsp || saved>=hi || (saved&15)) return 0;
+    runtime_guest_fault_publish(-23);
+    ctx->Rcx=(DWORD64)(uintptr_t)target;
+    ctx->Rdx=1;
+    ctx->Rip=(DWORD64)(uintptr_t)spartanport_longjmp;
+    return 1;
+}
 unsigned long long *gow3_probe_main_boundary(void) {
     return main_exit_recovery ? *main_exit_recovery : NULL;
 }
@@ -385,7 +420,12 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
         /* A required page failure must not be mistaken for a repaired
          * access or handed to a GPU protection retry. The fault handler
          * has returned and released its own pager/table locks. */
-        if (pager_fault<0) return EXCEPTION_CONTINUE_SEARCH;
+        if (pager_fault<0) {
+#ifdef GOW3_EMBEDDED_HOST
+            if(native_required_page_failed(info)) return EXCEPTION_CONTINUE_EXECUTION;
+#endif
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
 #ifdef GOW3_EMBEDDED_HOST
         /* Stop may have been published while this fault waited for the VM lock. */
         stop_fault=runtime_stop_handle_execute_fault(info);
@@ -1400,6 +1440,13 @@ int main(int argc, char **argv) {
     }
     if (!executable_entry) fail("entry is not executable");
 #ifdef GOW3_EMBEDDED_HOST
+    native_fault_count=0;
+    for(uint64_t i=0;i<ns;++i) if((segments[i].flags&1) && segments[i].size) {
+        native_fault_ranges[native_fault_count].start=(uintptr_t)(image+segments[i].address);
+        native_fault_ranges[native_fault_count].end=(uintptr_t)(image+segments[i].address+segments[i].size);
+        ++native_fault_count;
+    }
+    __atomic_store_n(&native_fault_ready,1,__ATOMIC_RELEASE);
     runtime_stop_publish_code();
 #endif
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
@@ -1543,6 +1590,10 @@ int gow3_probe_release_loader_quiescent(void) {
         if (!RemoveVectoredExceptionHandler(loader_veh)) return 0;
         loader_veh=NULL;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    __atomic_store_n(&native_fault_ready,0,__ATOMIC_RELEASE);
+    native_fault_count=0;
+#endif
     runtime_set_report_hook(NULL);
     runtime_clear_guest_bindings_quiescent();
     runtime_kernel_clear_guest_callbacks_quiescent();

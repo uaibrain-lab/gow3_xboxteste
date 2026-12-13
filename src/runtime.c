@@ -62,6 +62,11 @@ static void remember_guest_exit(int status) {
         __atomic_store_n(&guest_exit_status_set,2,__ATOMIC_RELEASE);
     }
 }
+/* VEH-safe: first explicit failure/status plus cancellation flag only. */
+void runtime_guest_fault_publish(int status) {
+    remember_guest_exit(status);
+    runtime_guest_stop_publish();
+}
 int runtime_guest_exit_status(int *status) {
     if (__atomic_load_n(&guest_exit_status_set,__ATOMIC_ACQUIRE)!=2) return 0;
     if (status) *status=guest_exit_status_value;

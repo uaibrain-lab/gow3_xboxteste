@@ -1093,6 +1093,9 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
     return found;
 }
 #if defined(GOW3_UWP) && defined(GOW3_EMBEDDED_HOST)
+/* A pager failure may occur in an HLE memory operation with an outer
+ * recursive lock. Never abandon that operation by jumping to guest entry. */
+int runtime_memory_fault_boundary_safe(void) { return !exclusive_depth && !shared_depth; }
 void runtime_memory_stop_lock(void) { write_lock(); }
 void runtime_memory_stop_unlock(void) { write_unlock(); }
 int runtime_memory_collect_exec_locked(int (*append)(void*,size_t)) {
