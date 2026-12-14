@@ -81,6 +81,11 @@ if(GOW3_EMBEDDED_HOST)
   target_compile_definitions(gow3-nx-stop-test PRIVATE GOW3_UWP GOW3_EMBEDDED_HOST GOW3_EXPERIMENTAL_NX_STOP NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _TIMESPEC_DEFINED)
   target_compile_options(gow3-nx-stop-test PRIVATE /clang:-masm=att)
   target_link_libraries(gow3-nx-stop-test PRIVATE WindowsApp bcrypt "${GOW3_PTHREAD}/lib/libwinpthread.dll.a")
+  add_executable(gow3-sema-embedded-test EXCLUDE_FROM_ALL
+    "${GOW3_ROOT}/tests/test_sema_embedded_win.c" "${GOW3_ROOT}/src/runtime_sema.c")
+  target_include_directories(gow3-sema-embedded-test PRIVATE "${GOW3_ROOT}/src" platform platform/compat "${GOW3_PTHREAD}/include")
+  target_compile_definitions(gow3-sema-embedded-test PRIVATE GOW3_UWP GOW3_EMBEDDED_HOST NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _TIMESPEC_DEFINED)
+  target_link_libraries(gow3-sema-embedded-test PRIVATE WindowsApp "${GOW3_PTHREAD}/lib/libwinpthread.dll.a")
 endif()
 if(GOW3_EMBEDDED_HOST)
   # Separate staging root: the host copies its contents into the one APPX.
