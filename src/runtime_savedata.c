@@ -185,6 +185,17 @@ static void root(int32_t user, const char *title, char *out, size_t size) {
 static int valid_name(const char *name, size_t max) {
     size_t n=strnlen(name,max);
     if (!n || n==max) return 0;
+#ifdef GOW3_EMBEDDED_HOST
+    if(name[n-1]=='.' || name[n-1]==' ' || (n>=8 && !_stricmp(name+n-8,".sce_sys"))) return 0;
+    for(size_t i=0;i<n;++i)
+        if((unsigned char)name[i]<32 || strchr(":*?\"<>|",name[i])) return 0;
+    char stem[32];
+    size_t len=strcspn(name,".");
+    if(len>=sizeof(stem)) return 0;
+    memcpy(stem,name,len); stem[len]=0;
+    if(!_stricmp(stem,"CON") || !_stricmp(stem,"PRN") || !_stricmp(stem,"AUX") || !_stricmp(stem,"NUL") ||
+       (len==4 && (!_strnicmp(stem,"COM",3) || !_strnicmp(stem,"LPT",3)) && stem[3]>='1' && stem[3]<='9')) return 0;
+#endif
     for (size_t i=0;i<n;++i) if (name[i]=='/' || name[i]=='\\' || (name[i]=='.' && (i==0 || name[i-1]=='.'))) return 0;
     return 1;
 }
@@ -215,8 +226,12 @@ static void remove_tree(const char *path) { nftw(path,remove_entry,16,FTW_DEPTH|
 #ifdef GOW3_EMBEDDED_HOST
 #include "runtime_save_generation.inc"
 static SaveGeneration stages[SLOTS];
+static int stage_published[SLOTS];
 static int publish_slot(void *context) {
-    return save_generation_publish((const SaveGeneration*)context);
+    int slot=*(int*)context;
+    if(!save_generation_publish(&stages[slot])) return 0;
+    stage_published[slot]=1;
+    return 1;
 }
 #endif
 /* A save's param (title, subtitle, date) for the save dialog; 0 when it exists. */
@@ -269,6 +284,7 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (user<0) return ERR_INVALID_USER;
     if (!dir || !result || !valid_name(dir->data,sizeof(dir->data))) return ERR_PARAMETER;
+    if(title && !valid_name(title,10)) return ERR_PARAMETER;
     char base[600], host[640], meta[680];
     root(user,title,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
@@ -297,6 +313,7 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
 #ifdef GOW3_EMBEDDED_HOST
     memset(&stages[slot],0,sizeof(stages[slot]));
+    stage_published[slot]=0;
     slots[slot].read_only=(mode&MODE_RDONLY)!=0;
     snprintf(slots[slot].logical,sizeof(slots[slot].logical),"%s",host);
     const SaveGeneration *active=&old;
@@ -385,12 +402,14 @@ static ABI int32_t save_umount(const MountPoint *point) {
     int32_t result=ERR_NOT_FOUND;
     if (slot>=0) {
 #ifdef GOW3_EMBEDDED_HOST
-        int error=runtime_file_unmount_save(point->data,publish_slot,&stages[slot]);
+        int error=runtime_file_unmount_save(point->data,publish_slot,&slot);
         if(error) result=error==EBUSY ? ERR_BAD_MOUNTED : ERR_INTERNAL;
         else {
-            /* A clean stage can be left unpublished; it is invisible
-             * to future reads. Cleanup must never delete a published stage. */
+            /* Only a stage that never published can be discarded here. */
+            if(stages[slot].generation[0] && !stage_published[slot])
+                remove_tree(stages[slot].generation);
             memset(&stages[slot],0,sizeof(stages[slot]));
+            stage_published[slot]=0;
             slots[slot].used=0; result=0;
         }
 #else
@@ -452,6 +471,8 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
 static int32_t save_delete_impl(const Delete *d) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!d || !d->dir || !valid_name(d->dir->data,sizeof(d->dir->data))) return ERR_PARAMETER;
+    if(d->user<0) return ERR_INVALID_USER;
+    if(d->title && !valid_name(d->title->data,sizeof(d->title->data))) return ERR_PARAMETER;
     char base[600], host[640], meta[680];
     root(d->user,d->title ? d->title->data : NULL,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,d->dir->data);
@@ -514,21 +535,61 @@ static int compare(const void *a, const void *b) {
 static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!cond || !result) return ERR_PARAMETER;
+    if(cond->user<0) return ERR_INVALID_USER;
+    if(cond->title && !valid_name(cond->title->data,sizeof(cond->title->data))) return ERR_PARAMETER;
+    if(cond->dir && strnlen(cond->dir->data,sizeof(cond->dir->data))==sizeof(cond->dir->data)) return ERR_PARAMETER;
     char base[600];
     root(cond->user,cond->title ? cond->title->data : NULL,base,sizeof(base));
     Entry *entries=NULL; size_t count=0, capacity=0;
-    DIR *d=opendir(base);
-    for (struct dirent *e; d && (e=readdir(d));) {
-        size_t n=strlen(e->d_name);
-        if (e->d_name[0]=='.' || n>=32 || (n>8 && !strcmp(e->d_name+n-8,".sce_sys"))) continue;
-        if (cond->dir && cond->dir->data[0] && !like(e->d_name,cond->dir->data)) continue;
-        if (count==capacity) { capacity=capacity ? capacity*2 : 16; entries=realloc(entries,capacity*sizeof(*entries)); }
-        snprintf(entries[count].name,32,"%s",e->d_name);
-        char meta[680]; snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,e->d_name);
-        read_param(meta,&entries[count].param);
-        ++count;
+    pthread_mutex_lock(&lock);
+    int failed=0;
+#ifdef GOW3_EMBEDDED_HOST
+    char catalog[700];
+    if(!save_join(catalog,sizeof(catalog),base,".arara-save")) failed=1;
+    const char *roots[]={base,catalog};
+#else
+    const char *roots[]={base};
+#endif
+    for(size_t pass=0;!failed && pass<sizeof(roots)/sizeof(*roots);++pass) {
+        DIR *d=opendir(roots[pass]);
+        if(!d) { if(errno!=ENOENT) failed=1; continue; }
+        for(struct dirent *e;(e=readdir(d));) {
+            if(!valid_name(e->d_name,32)) continue;
+            if(cond->dir && cond->dir->data[0] && !like(e->d_name,cond->dir->data)) continue;
+            char meta[700];
+#ifdef GOW3_EMBEDDED_HOST
+            /* Both legacy and managed catalog entries resolve through
+             * the marker. Unpublished stages and tombstones stay hidden. */
+            SaveGeneration g;
+            int exists=save_generation_resolve(base,e->d_name,&g);
+            if(exists<=0) { if(exists<0) failed=1; if(failed) break; continue; }
+            int duplicate=0;
+            for(size_t i=0;i<count;++i) if(!_stricmp(entries[i].name,e->d_name)) { duplicate=1; break; }
+            if(duplicate) continue;
+            snprintf(meta,sizeof(meta),"%s",g.meta);
+#else
+            size_t n=strlen(e->d_name);
+            if(n>=8 && !strcmp(e->d_name+n-8,".sce_sys")) continue;
+            char host[700]; struct stat st;
+            snprintf(host,sizeof(host),"%s/%s",base,e->d_name);
+            if(stat(host,&st) || !S_ISDIR(st.st_mode)) continue;
+            snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,e->d_name);
+#endif
+            if(count==capacity) {
+                if(capacity>SIZE_MAX/2/sizeof(*entries)) { failed=1; break; }
+                size_t next=capacity ? capacity*2 : 16;
+                Entry *p=realloc(entries,next*sizeof(*entries));
+                if(!p) { failed=1; break; }
+                entries=p; capacity=next;
+            }
+            memset(&entries[count],0,sizeof(entries[count]));
+            snprintf(entries[count].name,32,"%s",e->d_name);
+            read_param(meta,&entries[count].param);
+            ++count;
+        }
+        closedir(d);
     }
-    if (d) closedir(d);
+    if(failed || count>UINT32_MAX) { free(entries); pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     sort_key=cond->key; sort_order=cond->order;
     if (count) qsort(entries,count,sizeof(*entries),compare);
     result->hits=(uint32_t)count;
@@ -540,6 +601,7 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
     }
     result->set_count=set;
     free(entries);
+    pthread_mutex_unlock(&lock);
     return 0;
 }
 /* SaveDataMemory: one fixed-size blob per user/title. */
@@ -658,6 +720,7 @@ int runtime_savedata_shutdown_quiescent(void) {
     memset(slots,0,sizeof(slots));
 #ifdef GOW3_EMBEDDED_HOST
     memset(stages,0,sizeof(stages));
+    memset(stage_published,0,sizeof(stage_published));
 #endif
     memset(memory_path,0,sizeof(memory_path));
     memory_size=0;
