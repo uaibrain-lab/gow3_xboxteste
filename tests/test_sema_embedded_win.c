@@ -74,10 +74,24 @@ int main(void) {
          * native wait in a bounded time. Then exercise ordered rearm. */
         InterlockedExchange(&stopping,1);
         CHECK(joined(t) && (uint32_t)j.result==0x80020055u);
+        /* A bare guest flag is not the module's terminal seal. */
+        CHECK(!runtime_sema_release_quiescent());
+        CHECK(!runtime_sema_reset_quiescent());
+        uint32_t rejected=0;
+        CHECK((uint32_t)create(&rejected,"blocked",1,0,2,NULL)==0x80020055u);
+        CHECK(rejected==0);
         CHECK(runtime_sema_request_stop());
+        /* Even after all waiters leave, reset must not skip release. */
+        CHECK(!runtime_sema_reset_quiescent());
         CHECK(runtime_sema_release_quiescent());
         CHECK(runtime_sema_reset_quiescent());
         InterlockedExchange(&stopping,0);
+        uint32_t fresh=0;
+        CHECK(create(&fresh,"second boot",1,1,2,NULL)==0);
+        CHECK(fresh>id);
+        CHECK((uint32_t)poll_sema(id,1)==0x80020003u);
+        CHECK(poll_sema(fresh,1)==0);
+        CHECK(delete_sema(fresh)==0);
     }
     puts("PASS: embedded semaphore wake, timeout, delete, flag-only stop and rearm");
     return 0;
