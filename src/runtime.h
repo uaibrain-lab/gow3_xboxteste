@@ -105,6 +105,8 @@ int runtime_thread_reopen_quiescent(void);
 int gow3_probe_reset_loader_quiescent(void);
 /* Caller must prove every runtime/HLE caller quiescent first. */
 int runtime_mutex_release_quiescent(void);
+int runtime_mutex_has_held_current(void);
+int runtime_rwlock_has_held_current(void);
 int runtime_mutex_release_held_current(void);
 int runtime_rwlock_release_held_current(void);
 int runtime_rwlock_release_quiescent(void);
