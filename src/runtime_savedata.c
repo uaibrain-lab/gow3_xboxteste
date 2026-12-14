@@ -70,7 +70,7 @@ _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name sear
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
 static char title_id[16]="UNKNOWN";
-static struct { int used, read_only; char host[700], meta[700]; } slots[SLOTS];
+static struct { int used, read_only; char host[700], meta[700], logical[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
@@ -212,21 +212,44 @@ static int remove_entry(const char *path, const struct stat *st, int flag, struc
 static void remove_tree(const char *path) { nftw(path,remove_entry,16,FTW_DEPTH|FTW_PHYS); }
 #endif
 
+#ifdef GOW3_EMBEDDED_HOST
+#include "runtime_save_generation.inc"
+static SaveGeneration stages[SLOTS];
+static int publish_slot(void *context) {
+    return save_generation_publish((const SaveGeneration*)context);
+}
+#endif
 /* A save's param (title, subtitle, date) for the save dialog; 0 when it exists. */
 int runtime_savedata_param(int32_t user, const char *dir, void *param) {
     if (!valid_name(dir,32)) return -1;
     char base[600], meta[680];
     root(user,NULL,base,sizeof(base));
+#ifdef GOW3_EMBEDDED_HOST
+    pthread_mutex_lock(&lock);
+    SaveGeneration g;
+    int r=save_generation_resolve(base,dir,&g)==1 ? read_param(g.meta,(Param*)param) : -1;
+    pthread_mutex_unlock(&lock);
+    return r;
+#else
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir);
     return read_param(meta,(Param *)param);
+#endif
 }
 /* Host path of a save's icon0.png (the location picture in the save dialog); 0 when named. */
 int runtime_savedata_icon(int32_t user, const char *dir, char *out, size_t size) {
     if (!valid_name(dir,32)) return -1;
     char base[600];
     root(user,NULL,base,sizeof(base));
+#ifdef GOW3_EMBEDDED_HOST
+    pthread_mutex_lock(&lock);
+    SaveGeneration g;
+    int r=save_generation_resolve(base,dir,&g)==1 && save_join(out,size,g.meta,"icon0.png") ? 0 : -1;
+    pthread_mutex_unlock(&lock);
+    return r;
+#else
     snprintf(out,size,"%s/%s.sce_sys/icon0.png",base,dir);
     return 0;
+#endif
 }
 static ABI int32_t save_initialize(const void *param) { (void)param; initialized=1; return 0; }
 static ABI int32_t save_terminate(void) {
@@ -251,36 +274,63 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
     pthread_mutex_lock(&lock);
+#ifdef GOW3_EMBEDDED_HOST
+    SaveGeneration old;
+    int exists=save_generation_resolve(base,dir->data,&old);
+    if(exists<0) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
+    if(!exists && (mode&MODE_RDONLY)) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
+#else
     struct stat st;
     int exists=!stat(host,&st) && S_ISDIR(st.st_mode);
+#endif
     if ((mode & MODE_CREATE) && exists) { pthread_mutex_unlock(&lock); return ERR_EXISTS; }
     if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
     int slot=-1;
     for (int i=0;i<SLOTS;++i) {
+#ifdef GOW3_EMBEDDED_HOST
+        if(slots[i].used && !_stricmp(slots[i].logical,host)) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
+#else
         if (slots[i].used && !strcmp(slots[i].host,host)) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
+#endif
         if (!slots[i].used && slot<0) slot=i;
     }
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
+#ifdef GOW3_EMBEDDED_HOST
+    memset(&stages[slot],0,sizeof(stages[slot]));
+    slots[slot].read_only=(mode&MODE_RDONLY)!=0;
+    snprintf(slots[slot].logical,sizeof(slots[slot].logical),"%s",host);
+    const SaveGeneration *active=&old;
+    if(!slots[slot].read_only) {
+        if(!save_generation_prepare(base,dir->data,&old,exists,&stages[slot])) {
+            pthread_mutex_unlock(&lock); return ERR_INTERNAL;
+        }
+        active=&stages[slot];
+    }
+    snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",active->data);
+    snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",active->meta);
+#else
     if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     if (!exists) {
         Param empty={0};
         if (!write_param(meta,&empty)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     }
-    slots[slot].used=1;
-#ifdef GOW3_EMBEDDED_HOST
-    slots[slot].read_only=(mode & MODE_RDONLY)!=0;
-#endif
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
+#endif
+    slots[slot].used=1;
     memset(result,0,sizeof(*result));
     char point[32];
     snprintf(point,sizeof(point),"/savedata%d",slot&15);
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
 #ifdef GOW3_EMBEDDED_HOST
-    if (runtime_file_mount_save(result->point.data,host,slots[slot].read_only,!exists)) {
+    if (runtime_file_mount_save(result->point.data,slots[slot].host,slots[slot].read_only,!exists)) {
 #else
     if (runtime_file_mount(result->point.data,host)) {
+#endif
+#ifdef GOW3_EMBEDDED_HOST
+        if(stages[slot].generation[0]) remove_tree(stages[slot].generation);
+        memset(&stages[slot],0,sizeof(stages[slot]));
 #endif
         slots[slot].used=0;
         memset(result,0,sizeof(*result));
@@ -335,9 +385,14 @@ static ABI int32_t save_umount(const MountPoint *point) {
     int32_t result=ERR_NOT_FOUND;
     if (slot>=0) {
 #ifdef GOW3_EMBEDDED_HOST
-        int error=runtime_file_unmount_save(point->data);
+        int error=runtime_file_unmount_save(point->data,publish_slot,&stages[slot]);
         if(error) result=error==EBUSY ? ERR_BAD_MOUNTED : ERR_INTERNAL;
-        else { slots[slot].used=0; result=0; }
+        else {
+            /* A clean stage can be left unpublished; it is invisible
+             * to future reads. Cleanup must never delete a published stage. */
+            memset(&stages[slot],0,sizeof(stages[slot]));
+            slots[slot].used=0; result=0;
+        }
 #else
         runtime_file_unmount(point->data);
         slots[slot].used=0;
@@ -403,13 +458,30 @@ static int32_t save_delete_impl(const Delete *d) {
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,d->dir->data);
     struct stat st;
     pthread_mutex_lock(&lock);
-    for(int i=0;i<SLOTS;++i) if(slots[i].used && !strcmp(slots[i].host,host)) {
+    for(int i=0;i<SLOTS;++i) if(slots[i].used &&
+#ifdef GOW3_EMBEDDED_HOST
+        !_stricmp(slots[i].logical,host)
+#else
+        !strcmp(slots[i].host,host)
+#endif
+        ) {
         pthread_mutex_unlock(&lock);
         return ERR_BAD_MOUNTED;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    SaveGeneration g;
+    int exists=save_generation_resolve(base,d->dir->data,&g);
+    if(exists<=0) { pthread_mutex_unlock(&lock); return exists<0 ? ERR_INTERNAL : ERR_NOT_FOUND; }
+    char parent[700];
+    if(!save_generation_parent(base,d->dir->data,parent) || make_dirs(parent) ||
+       !replace_save_file(g.marker,"deleted",7)) {
+        pthread_mutex_unlock(&lock); return ERR_INTERNAL;
+    }
+#else
     if (stat(host,&st)) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
     remove_tree(host);
     remove_tree(meta);
+#endif
     pthread_mutex_unlock(&lock);
     printf("Runtime: save data '%s' deleted\n",d->dir->data);
     return 0;
@@ -584,6 +656,9 @@ int runtime_savedata_shutdown_quiescent(void) {
         runtime_file_unmount(point);
     }
     memset(slots,0,sizeof(slots));
+#ifdef GOW3_EMBEDDED_HOST
+    memset(stages,0,sizeof(stages));
+#endif
     memset(memory_path,0,sizeof(memory_path));
     memory_size=0;
     initialized=0;

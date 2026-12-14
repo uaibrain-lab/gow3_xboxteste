@@ -33,7 +33,7 @@ typedef struct stat HostStat;
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define MAX_FILES 1024
-#define MAX_MOUNTS 16
+#define MAX_MOUNTS 32
 
 typedef struct { int64_t sec, nsec; } GuestTimespec;
 typedef struct {
@@ -50,7 +50,7 @@ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 typedef struct { int used, host, writable, stop_mutation; Listing *dir; size_t position; char path[512]; } File;
-typedef struct { char guest[64]; char host[512]; int read_only, save_transaction, dirty_lease; } Mount;
+typedef struct { char guest[64]; char host[768]; int read_only, save_transaction, dirty_lease; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
@@ -117,7 +117,7 @@ void runtime_file_profile_report(void) {
 }
 
 static int mount_access_impl(const char *guest,const char *host,int read_only,int save_transaction,int dirty) {
-    if(!guest || !host || !*guest || !*host || strlen(guest)>=64 || strlen(host)>=512) return -1;
+    if(!guest || !host || !*guest || !*host || strlen(guest)>=64 || strlen(host)>=sizeof(mounts[0].host)) return -1;
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
         /* Never replace a live save mount, even with an identical name. */
@@ -126,7 +126,7 @@ static int mount_access_impl(const char *guest,const char *host,int read_only,in
         mounts[i].read_only=read_only;
         pthread_mutex_unlock(&lock); return 0;
     }
-    if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
+    if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=sizeof(mounts[0].host)) { pthread_mutex_unlock(&lock); return -1; }
 #ifdef GOW3_EMBEDDED_HOST
     if(dirty && !runtime_stop_begin_mutation()) { pthread_mutex_unlock(&lock); return -1; }
 #endif
@@ -172,7 +172,7 @@ int runtime_file_mount(const char *guest,const char *host) {
 /* A successful guest unmount is the save transaction commit boundary.
  * Exclude concurrent path I/O and require every descriptor to have closed
  * durably before releasing the mount's dirty lease. */
-int runtime_file_unmount_save(const char *guest) {
+int runtime_file_unmount_save(const char *guest,int (*publish)(void *),void *context) {
     int result=ENOENT;
     AcquireSRWLockExclusive(&mount_lifetime);
     pthread_mutex_lock(&lock);
@@ -189,6 +189,7 @@ int runtime_file_unmount_save(const char *guest) {
 #ifdef GOW3_UWP
         if(!result && durable_close_failed) result=EIO;
 #endif
+        if(!result && m->dirty_lease && publish && !publish(context)) result=EIO;
         if(!result) {
             if(m->dirty_lease) runtime_stop_end_mutation();
             *m=mounts[--mount_count];
