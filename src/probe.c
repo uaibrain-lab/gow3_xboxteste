@@ -1449,7 +1449,7 @@ int main(int argc, char **argv) {
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     publish_engine_fps();
 #ifdef GOW3_EMBEDDED_HOST
-    if (runtime_guest_stop_requested()) return 20;
+    if (runtime_guest_stop_requested()) return 0; /* cooperative cancellation, not loader failure */
 #endif
 #ifdef GOW3_EMBEDDED_HOST
     /* Even a non-native-libc boot uses the native guest entry, HLE locks
@@ -1486,7 +1486,7 @@ int main(int argc, char **argv) {
         /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
         for (uint64_t m=0;m<module_count;++m) {
 #ifdef GOW3_EMBEDDED_HOST
-            if (runtime_guest_stop_requested()) return 20;
+            if (runtime_guest_stop_requested()) return 0; /* cooperative cancellation, not loader failure */
 #endif
             printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);
             typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
@@ -1516,7 +1516,7 @@ int main(int argc, char **argv) {
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
 #ifdef GOW3_EMBEDDED_HOST
     bootstrap_recovery=NULL;
-    if (runtime_guest_stop_requested()) return 20;
+    if (runtime_guest_stop_requested()) return 0; /* cooperative cancellation, not loader failure */
 #endif
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
@@ -1561,7 +1561,8 @@ int main(int argc, char **argv) {
  * explicit loader bootstrap failures only. Neither guest exit nor a host
  * stop request may jump here while native/HLE code is executing. */
 int gow3_probe_main(int argc,char **argv) {
-    if (bootstrap_recovery || main_exit_recovery || loader_released || argc<2 || !argv || runtime_guest_stop_requested()) return 20;
+    if (bootstrap_recovery || main_exit_recovery || loader_released || argc<2 || !argv) return 20;
+    if (runtime_guest_stop_requested()) return 0;
     main_exit_status=0;
     spartanport_jmp_buf recovery;
     bootstrap_recovery=&recovery;
