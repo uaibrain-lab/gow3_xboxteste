@@ -861,7 +861,7 @@ extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status)
             std::lock_guard<std::mutex> guard(embedded_run_mutex);
             if(runtime_guest_stop_requested()) {
                 embedded_run_state=EmbeddedRunState::Returned;
-                *loader_status=20;
+                *loader_status=0; // cancellation before guest entry
                 return 1;
             }
             embedded_run_state=EmbeddedRunState::Running;
