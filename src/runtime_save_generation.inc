@@ -64,6 +64,18 @@ static int save_generation_resolve(const char *base,const char *name,SaveGenerat
 /* Exclusive catalog ownership covers staging, publication and recovery.
  * A process crash closes the handle; no PID/time heuristics are needed. */
 static HANDLE save_writer_lock(const char *parent) {
+    DWORD attr=GetFileAttributesA(parent);
+    if(attr==INVALID_FILE_ATTRIBUTES || !(attr&FILE_ATTRIBUTE_DIRECTORY) ||
+       (attr&FILE_ATTRIBUTE_REPARSE_POINT)) return NULL;
+    char catalog[700];
+    int n=snprintf(catalog,sizeof(catalog),"%s",parent);
+    if(n<0 || (size_t)n>=sizeof(catalog)) return NULL;
+    char *slash=strrchr(catalog,'/');
+    if(!slash) return NULL;
+    *slash=0;
+    attr=GetFileAttributesA(catalog);
+    if(attr==INVALID_FILE_ATTRIBUTES || !(attr&FILE_ATTRIBUTE_DIRECTORY) ||
+       (attr&FILE_ATTRIBUTE_REPARSE_POINT)) return NULL;
     char path[700]; wchar_t wide[700];
     if(!save_join(path,sizeof(path),parent,"writer.lock") ||
        !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,700)) return NULL;

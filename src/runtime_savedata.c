@@ -19,6 +19,9 @@
 #include <fcntl.h>
 #ifdef _WIN32
 #include <windows.h>
+#ifdef GOW3_EMBEDDED_HOST
+#include <fileapifromapp.h>
+#endif
 #endif
 #ifndef _WIN32
 #include <ftw.h>
@@ -229,6 +232,11 @@ static SaveGeneration stages[SLOTS];
 static int stage_published[SLOTS];
 static int publish_slot(void *context) {
     int slot=*(int*)context;
+    /* A failed CRT metadata write may have left incomplete staged data.
+     * Do not publish it as the last valid save. */
+#ifdef GOW3_UWP
+    if(__atomic_load_n(&save_io_failed,__ATOMIC_ACQUIRE)) return 0;
+#endif
     if(!save_generation_publish(&stages[slot])) return 0;
     stage_published[slot]=1;
     return 1;

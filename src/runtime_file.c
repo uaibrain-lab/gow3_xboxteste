@@ -145,7 +145,10 @@ int runtime_file_mount_access(const char *guest,const char *host,int read_only) 
 }
 #ifdef GOW3_EMBEDDED_HOST
 int runtime_file_mount_save(const char *guest,const char *host,int read_only,int created) {
-    return mount_access_impl(guest,host,read_only,1,created);
+    AcquireSRWLockExclusive(&mount_lifetime);
+    int result=mount_access_impl(guest,host,read_only,1,created);
+    ReleaseSRWLockExclusive(&mount_lifetime);
+    return result;
 }
 static int mark_mount_dirty_locked(Mount *m) {
     if(m->read_only) return EROFS;
