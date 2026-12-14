@@ -403,9 +403,17 @@ extern "C" int spartanportgpu_stop_graphics_workers(void) {
     if(!runtime_guest_stop_requested() || !runtime_thread_all_drained()) return 0;
     if(liverpool) liverpool->CancelGuestPacketsForHost();
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    if (liverpool && !liverpool->HostWorkRetired()) return 0;
+#else
     if (liverpool && (!liverpool->IsGpuIdle() || liverpool->PendingCommands())) return 0;
+#endif
     Libraries::VideoOut::StopPresentationForHost();
+#ifdef GOW3_EMBEDDED_HOST
+    if (liverpool && !liverpool->HostWorkRetired()) return 0;
+#else
     if (liverpool && (!liverpool->IsGpuIdle() || liverpool->PendingCommands())) return 0;
+#endif
 #ifdef GOW3_EMBEDDED_HOST
     // Keep the GPU command processor alive while deferred guest copies
     // could still need its readback path. Never drop unfinished epochs.
