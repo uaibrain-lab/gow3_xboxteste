@@ -44,6 +44,9 @@ int runtime_stop_prepare_boundary_redirect(void *exception_info) {
     if(!runtime_thread_self() || !runtime_memory_fault_boundary_safe()) return 0;
 #endif
     unsigned long long *target=runtime_guest_callback_target();
+    // An unarmed inner callback must never be bypassed to an outer
+    // entry frame: its native owner might have live resources.
+    if(!target && runtime_guest_callback_active()) return 0;
     if(!target) target=gow3_probe_main_boundary();
     const int stack_buffer=target!=NULL;
     if(!target) target=runtime_thread_entry_boundary();
