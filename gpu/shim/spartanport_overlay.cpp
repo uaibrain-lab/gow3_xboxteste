@@ -1016,7 +1016,8 @@ bool UseHostMenu() {
 
 #ifdef GOW3_EMBEDDED_HOST
 int ToggleHostExitMenu() {
-    std::scoped_lock lock{imgui_mutex};
+    std::unique_lock lock{imgui_mutex,std::try_to_lock};
+    if(!lock.owns_lock()) return 0;
     if (!host_owns_menu || !initialized || !overlay_context) return 0;
     // Host only toggles a deferred request when no stop call is in flight.
     if (host_exit_menu == 3) { host_exit_menu=0; host_exit_drawn=false; return 1; }
