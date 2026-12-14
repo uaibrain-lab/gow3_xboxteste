@@ -18,9 +18,24 @@ namespace Libraries::AvPlayer {
 // A synchronous callback cannot destroy/join the native player on its stack.
 struct AvGuestCallbackScope {
     inline static thread_local unsigned depth=0;
-    AvGuestCallbackScope() { ++depth; }
-    ~AvGuestCallbackScope() { --depth; }
+    inline static thread_local unsigned resource_depth=0;
+    // File/allocator callbacks may run while native player locks are held.
+    // Event callbacks are a separate case: their owner releases the locks
+    // before dispatch and the game may legitimately query player state.
+    explicit AvGuestCallbackScope(bool resource=false) : resource(resource) {
+        ++depth;
+        if(resource) ++resource_depth;
+    }
+    ~AvGuestCallbackScope() {
+        if(resource) --resource_depth;
+        --depth;
+    }
+    AvGuestCallbackScope(const AvGuestCallbackScope&)=delete;
+    AvGuestCallbackScope& operator=(const AvGuestCallbackScope&)=delete;
     static bool Active() { return depth!=0; }
+    static bool ResourceActive() { return resource_depth!=0; }
+private:
+    bool resource;
 };
 // Only the terminal coordinator may use this scope, after all native
 // guest and callback workers are proven drained.
