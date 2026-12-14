@@ -8,6 +8,9 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#ifdef GOW3_EMBEDDED_HOST
+#include <windows.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 typedef struct Waiter {
     int32_t need, result;
