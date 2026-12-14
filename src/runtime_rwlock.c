@@ -209,24 +209,32 @@ static ABI int32_t rw_destroy(Rwlock **handle) {
 /* Release only holdings of the calling native thread, after its guest
  * frames have left. Existing per-thread Holder records cover recursive reads
  * without a second fixed-capacity tracking structure. */
+int runtime_rwlock_has_held_current(void) {
+    int found=0;
+    pthread_mutex_lock(&registry_lock);
+    for(Rwlock *r=registry;r && !found;r=r->next)
+        for(Holder *h=r->holders;h;h=h->next)
+            if(pthread_equal(h->thread,pthread_self()) && (h->pending || h->writer || h->readers)) { found=1; break; }
+    pthread_mutex_unlock(&registry_lock);
+    return found;
+}
 int runtime_rwlock_release_held_current(void) {
+    int ok=1;
     pthread_mutex_lock(&registry_lock);
     for (Rwlock *r=registry;r;r=r->next) {
         Holder *h=r->holders;
         while (h && !pthread_equal(h->thread,pthread_self())) h=h->next;
         if (!h) continue;
-        if (h->pending) { pthread_mutex_unlock(&registry_lock); return 0; }
+        if (h->pending) { ok=0; continue; }
         while (h->writer || h->readers) {
-            if (pthread_rwlock_unlock(&r->native)) {
-                pthread_mutex_unlock(&registry_lock); return 0;
-            }
+            if (pthread_rwlock_unlock(&r->native)) { ok=0; break; }
             if (h->writer) h->writer=0; else --h->readers;
             ++unlocks;
         }
         prune_locked(r,h);
     }
     pthread_mutex_unlock(&registry_lock);
-    return 1;
+    return ok;
 }
 /* Reconcile the isolated rwlock teardown with the shared stop flag. */
 int runtime_rwlock_release_quiescent(void) {
