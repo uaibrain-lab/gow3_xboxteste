@@ -89,12 +89,14 @@ int runtime_mutex_release_held_current(void) {
         GuestMutex *m=h->mutex;
         // A failed lock remains tracked. Continue releasing independent
         // locks on this owner, without retrying a failed unlock forever.
-        while(*link==h) {
-            if(!h->depth || held_unlock(m)) {
+        for(;;) {
+            const unsigned depth=h->depth;
+            if(!depth || held_unlock(m)) {
                 ok=0;
                 link=&h->next;
                 break;
             }
+            if(depth==1) break; // h was freed; link now points to next
         }
     }
     return ok;
