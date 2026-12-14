@@ -119,6 +119,7 @@ static int sleep_ns_remaining(uint64_t ns,uintptr_t caller,uint64_t *remaining) 
     if(runtime_guest_stop_requested() && (left || !ns)) {
         if(remaining) *remaining=left;
         if(ns) runtime_wait_end();
+        runtime_guest_stop_poll_safe();
         return ECANCELED;
     }
 #elif defined(_WIN32)
@@ -186,7 +187,10 @@ static ABI int32_t get_pid(void) { return 1000; }
 static ABI int32_t yield(void) {
     runtime_thread_count_yield(0);
 #ifdef GOW3_EMBEDDED_HOST
-    if (runtime_guest_stop_requested()) { *runtime_errno()=85; return -1; }
+    if (runtime_guest_stop_requested()) {
+        runtime_guest_stop_poll_safe();
+        *runtime_errno()=85; return -1;
+    }
 #endif
     sched_yield(); return 0;
 }
