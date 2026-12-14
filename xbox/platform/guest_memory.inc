@@ -226,6 +226,9 @@ static int uwp_detach(UwpPage *page,int preserve) {
             } else memcpy(saved,(void*)page->address,PAGE);
         }
         if(page->placed && !VirtualFree((void*)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) {
+            /* The private view is still authoritative. A staged disk
+             * write must not be published as its committed backing. */
+            if(disk_snapshot) physical->hash_valid=0;
             uwp_swap_restore_protection(page,changed,old);
             free(saved);
             return -1;
