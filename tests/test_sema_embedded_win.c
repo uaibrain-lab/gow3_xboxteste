@@ -14,6 +14,8 @@ void runtime_wait_begin(const char *kind,const char *object,const void *address,
     (void)kind; (void)object; (void)address; (void)holder; (void)caller;
 }
 void runtime_wait_end(void) {}
+/* This fixture has no guest execution boundary. Verify ordinary cancellation. */
+void runtime_guest_stop_poll_safe(void) {}
 
 typedef int32_t (ABI *Create)(uint32_t *,const char *,uint32_t,int32_t,int32_t,const void *);
 typedef int32_t (ABI *Wait)(uint32_t,int32_t,uint32_t *);
