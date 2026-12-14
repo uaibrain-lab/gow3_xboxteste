@@ -106,6 +106,13 @@ public:
         discard_guest_packets.store(true,std::memory_order_release);
         submit_cv.notify_all();
     }
+    // Unlike gameplay's configurable IsGpuIdle(), host teardown must
+    // never ignore retired draw/fence work or a command already dequeued.
+    bool HostWorkRetired() {
+        std::scoped_lock lk{submit_mutex};
+        return num_submits==0 && work_retired && num_commands==0 &&
+               !submit_done && !host_processor_busy;
+    }
 #endif
 
     void SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb);
@@ -253,6 +260,7 @@ private:
     }
 #ifdef GOW3_EMBEDDED_HOST
     std::atomic<bool> discard_guest_packets{false};
+    bool host_processor_busy=false; // guarded by submit_mutex
 #endif
     void ProcessCommands();
     void Process(std::stop_token stoken);
