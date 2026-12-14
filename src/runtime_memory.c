@@ -522,7 +522,7 @@ static int direct_range_allocated(uint64_t phys, uint64_t size) {
 }
 
 static ABI uint64_t direct_size(void) { return POOL_SIZE; }
-static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
+static int32_t direct_allocate_transaction(int64_t low, int64_t high, uint64_t size,
                                   uint64_t alignment, int type, int64_t *out) {
     if (!alignment) alignment = PAGE;
     if (!out || low < 0 || high < 0 || !size || size % PAGE || !valid_alignment(alignment) || type < 0 || type > 10)
@@ -550,6 +550,13 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
     write_unlock();
     printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
     return 0;
+}
+static ABI int32_t direct_allocate(int64_t low,int64_t high,uint64_t size,
+                                  uint64_t alignment,int type,int64_t *out) {
+    pthread_mutex_lock(&vma_transaction);
+    int32_t result=direct_allocate_transaction(low,high,size,alignment,type,out);
+    pthread_mutex_unlock(&vma_transaction);
+    return result;
 }
 static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
@@ -696,7 +703,7 @@ static int32_t direct_release_transaction(uint64_t start, uint64_t size) {
         }
     }
     if(count>SIZE_MAX/2 || vma_reserve(2*count) ||
-       (hook_unmap && !reserve_hooks(count))) {
+       (hook_unmap && !hook_map)) {
         if(ranges!=local) free(ranges);
         write_unlock(); return NO_MEMORY;
     }
@@ -710,14 +717,33 @@ static int32_t direct_release_transaction(uint64_t start, uint64_t size) {
             ranges[j++]=(PendingHook){HOOK_UNMAP,v.start+a-v.phys,b-a};
         }
     }
-    if(uwp_unmap_physical(start,size)) {
+    /* Drain renderer access before detaching host mappings. The VMA
+     * transaction gate (also taken by direct_allocate) preserves the
+     * range and block metadata during the callback. Never wait for GPU
+     * work with the VM table lock held. */
+    GpuRange unmap=hook_unmap,restore=hook_map;
+    if(unmap && count) {
+        ++hook_active;
+        write_unlock();
+        for(size_t i=0;i<count;++i) unmap(ranges[i].address,ranges[i].size);
+        write_lock();
+    }
+    int rejected=0;
+#ifdef GOW3_EMBEDDED_HOST
+    rejected=runtime_stop_exec_revoked() || runtime_guest_stop_requested();
+#endif
+    if(rejected || uwp_unmap_physical(start,size)) {
+        write_unlock();
+        if(unmap && count) {
+            for(size_t i=0;i<count;++i) restore(ranges[i].address,ranges[i].size);
+            write_lock(); --hook_active; write_unlock();
+        }
         if(ranges!=local) free(ranges);
-        write_unlock(); return INVALID;
+        return INVALID;
     }
-    for(size_t i=0;i<count;++i) {
+    for(size_t i=0;i<count;++i)
         drop_range(ranges[i].address,ranges[i].address+ranges[i].size);
-        queue_hook(HOOK_UNMAP,ranges[i].address,ranges[i].size);
-    }
+    if(unmap && count) --hook_active;
     if(ranges!=local) free(ranges);
 #else
     for (size_t i=0; i<vma_count;) {
