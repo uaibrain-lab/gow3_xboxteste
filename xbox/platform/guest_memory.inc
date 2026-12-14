@@ -374,12 +374,81 @@ static int host_protect(uintptr_t address,uint64_t size,int prot) {
     uwp_commit_release();
     return result;
 }
+/* Guest mprotect is a transaction, unlike the GPU's fast temporary
+ * protection path. VM write lock is held by the caller. Keep both the
+ * logical permission and actual OS permission (which may differ due to
+ * GPU tracking). Journal allocation must precede all changes. */
+typedef struct { DWORD actual; int logical; unsigned char mapped; } UwpProtectUndo;
+static int uwp_guest_protect(uintptr_t address,uint64_t size,int prot) {
+    if(!size || address%4096 || size%4096 || size/4096>SIZE_MAX/sizeof(UwpProtectUndo)) return -1;
+    size_t count=(size_t)(size/4096), done=0;
+    UwpProtectUndo local[32];
+    UwpProtectUndo *undo=count<=32 ? local : malloc(count*sizeof(*undo));
+    if(!undo) return -1;
+    int result=0;
+    uwp_commit_acquire();
+    for(;done<count;++done) {
+        uintptr_t at=address+done*4096;
+        UwpPage *p=uwp_page(at);
+        if(!p || !p->mapped) { result=-1; break; }
+        unsigned i=(unsigned)((at-p->address)/4096), bit=1u<<i;
+        int swap=p->kind==3 || p->kind==4;
+        MEMORY_BASIC_INFORMATION info;
+        if(!VirtualQuery((void*)at,&info,sizeof(info))) { result=-1; break; }
+        if(info.State!=MEM_COMMIT && info.State!=MEM_RESERVE) { result=-1; break; }
+        int resident=info.State==MEM_COMMIT;
+        if(swap && resident!=!!(p->view_mask&bit)) { result=-1; break; }
+        undo[done]=(UwpProtectUndo){.actual=info.Protect,.logical=p->protection[i],.mapped=(unsigned char)resident};
+        if(resident && info.Protect!=win_prot(prot)) {
+            DWORD old;
+            if(!VirtualProtectFromApp((void*)at,4096,win_prot(prot),&old)) {
+                /* A view may not permit expanding its maximum access.
+                 * Remove only that view; retain its authoritative frame.
+                 * A later fault installs the view with the new permission. */
+                if(!swap || !UnmapViewOfFile2(GetCurrentProcess(),(void*)at,MEM_PRESERVE_PLACEHOLDER)) {
+                    result=-1; break;
+                }
+                p->view_mask&=~bit;
+                if(!p->view_mask) { p->kind=4; --uwp_swap_views; }
+            }
+        }
+        p->protection[i]=prot;
+    }
+    if(result) while(done) {
+        --done;
+        uintptr_t at=address+done*4096;
+        UwpPage *p=uwp_page(at);
+        unsigned i=(unsigned)((at-p->address)/4096), bit=1u<<i;
+        int swap=p->kind==3 || p->kind==4;
+        UwpProtectUndo old=undo[done];
+        if(old.mapped && (!swap || (p->view_mask&bit))) {
+            DWORD ignored;
+            if(!VirtualProtectFromApp((void*)at,4096,old.actual,&ignored)) {
+                if(!swap || !UnmapViewOfFile2(GetCurrentProcess(),(void*)at,MEM_PRESERVE_PLACEHOLDER))
+                    uwp_fail("guest protection rollback",at);
+                p->view_mask&=~bit;
+                if(!p->view_mask) { p->kind=4; --uwp_swap_views; }
+            }
+        }
+        p->protection[i]=old.logical;
+    }
+    uwp_commit_release();
+    if(undo!=local) free(undo);
+    return result;
+}
 static void host_discard(uint64_t offset,uint64_t size) {
     if(!uwp_physical) return;
     for(uint64_t at=offset;at<offset+size;at+=PAGE) {
         UwpPhysical *physical=&uwp_physical[at/PAGE];
         free(physical->saved); physical->saved=NULL;
         if(physical->section) { CloseHandle(physical->section); physical->section=NULL; }
+        /* An unmapped backing write can leave a resident frame without
+         * views. Discard must return that frame to the bounded pool. */
+        if(physical->frame) {
+            uwp_swap_frames[physical->frame-1]=0;
+            --uwp_swap_frame_count;
+            physical->frame=0;
+        }
         physical->owner=0; physical->references=0;
         if(physical->disk) { physical->disk=0; --uwp_swap_disk_pages; }
         physical->pinned=physical->hash_valid=0;

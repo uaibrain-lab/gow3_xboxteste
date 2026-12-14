@@ -681,7 +681,11 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     start&=~(uintptr_t)(PAGE-1);
     if (end>USER_MAX || (prot & ~0x37) || !covered(start,end,0)) return INVALID;
     if(vma_reserve(2)) return NO_MEMORY;
+#ifdef GOW3_UWP
+    if (uwp_guest_protect(start,end-start,host_prot(prot))) return INVALID;
+#else
     if (host_protect(start,end-start,host_prot(prot))) return INVALID;
+#endif
     int error; size_t i=carve(start,end,&error);
     if (error) return NO_MEMORY;
     for (; i<vma_count && vmas[i].start<end; ++i) { vmas[i].prot=prot; if (type>=0) vmas[i].type=type; }
