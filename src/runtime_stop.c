@@ -133,30 +133,38 @@ void runtime_stop_publish_code(void) {
 }
 static int revoke_execute(CodeRange range) {
     uintptr_t at=range.begin;
+    int ok=1;
     while(at<range.end) {
         MEMORY_BASIC_INFORMATION info;
         if(!VirtualQuery((void*)at,&info,sizeof(info)) ||
-           (info.State!=MEM_COMMIT && !(range.dynamic && info.State==MEM_RESERVE)) ||
            (uintptr_t)info.BaseAddress>at ||
            info.RegionSize>UINTPTR_MAX-(uintptr_t)info.BaseAddress) return 0;
         uintptr_t end=(uintptr_t)info.BaseAddress+info.RegionSize;
         if(end>range.end) end=range.end;
         if(end<=at) return 0;
-        if(info.State==MEM_RESERVE) { at=end; continue; }
+        if(info.State!=MEM_COMMIT) {
+            if(!(range.dynamic && info.State==MEM_RESERVE)) ok=0;
+            at=end;
+            continue;
+        }
         DWORD access=info.Protect&0xff, replacement=0;
         if(access==PAGE_EXECUTE || access==PAGE_EXECUTE_READ) replacement=PAGE_READONLY;
         else if(access==PAGE_EXECUTE_READWRITE) replacement=PAGE_READWRITE;
         else if(access==PAGE_EXECUTE_WRITECOPY) replacement=PAGE_WRITECOPY;
         if(replacement) {
             DWORD old;
-            if(info.Protect&PAGE_GUARD) return 0;
             replacement|=info.Protect&(PAGE_NOCACHE|PAGE_WRITECOMBINE);
-            if(!VirtualProtect((void*)at,end-at,replacement,&old)) return 0;
+            if((info.Protect&PAGE_GUARD) ||
+               !VirtualProtect((void*)at,end-at,replacement,&old)) {
+                ok=0;
+                at=end;
+                continue;
+            }
         }
-        if(!FlushInstructionCache(GetCurrentProcess(),(void*)at,end-at)) return 0;
+        if(!FlushInstructionCache(GetCurrentProcess(),(void*)at,end-at)) ok=0;
         at=end;
     }
-    return 1;
+    return ok;
 }
 int runtime_stop_request_terminal(void) {
     AcquireSRWLockExclusive(&code_lock);

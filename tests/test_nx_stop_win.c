@@ -92,14 +92,16 @@ static int run_case(int nested) {
  * from being revoked. Retry after the failing range becomes valid. */
 static int partial_case(void) {
     InterlockedExchange(&stopped,0);
-    unsigned char *reserved=VirtualAlloc(NULL,4096,MEM_RESERVE,PAGE_NOACCESS);
-    unsigned char *valid=VirtualAlloc(NULL,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
-    if(!reserved || !valid) return 0;
+    /* Two protection regions inside ONE registered range. A failure in
+     * the first must not leave the executable second region untouched. */
+    unsigned char *reserved=VirtualAlloc(NULL,8192,MEM_RESERVE,PAGE_NOACCESS);
+    if(!reserved) return 0;
+    unsigned char *valid=VirtualAlloc(reserved+4096,4096,MEM_COMMIT,PAGE_READWRITE);
+    if(valid!=reserved+4096) return 0;
     valid[0]=0xc3;
     DWORD old;
     if(!VirtualProtect(valid,4096,PAGE_EXECUTE_READ,&old) ||
-       !runtime_stop_register_exec(reserved,4096) ||
-       !runtime_stop_register_exec(valid,4096)) return 0;
+       !runtime_stop_register_exec(reserved,8192)) return 0;
     runtime_stop_publish_code();
     if(runtime_stop_request_terminal() || !runtime_guest_stop_requested() ||
        !runtime_stop_exec_revoked() || runtime_stop_begin_mutation()) return 0;
@@ -111,8 +113,7 @@ static int partial_case(void) {
        !runtime_stop_request_terminal()) return 0;
     if(!VirtualQuery(reserved,&info,sizeof(info)) ||
        (info.Protect&0xff)!=PAGE_READONLY) return 0;
-    return VirtualFree(reserved,0,MEM_RELEASE) &&
-           VirtualFree(valid,0,MEM_RELEASE) && runtime_stop_reset_quiescent();
+    return VirtualFree(reserved,0,MEM_RELEASE) && runtime_stop_reset_quiescent();
 }
 int main(void) {
     InitializeCriticalSection(&host_lock);
