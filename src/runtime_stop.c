@@ -168,11 +168,14 @@ static int revoke_execute(CodeRange range) {
 }
 int runtime_stop_request_terminal(void) {
     AcquireSRWLockExclusive(&code_lock);
-    if(dynamic_exec_seen || !seal_mutation_admission()) {
+    if(!seal_mutation_admission()) {
         ReleaseSRWLockExclusive(&code_lock);
         return 0;
     }
-    if(!code_ready) {
+    /* Low executable mappings outside the VMA inventory cannot safely be
+     * revoked by NX. They do not prohibit ordinary cooperative shutdown.
+     * Keep mutation admission sealed and never publish an NX trap for them. */
+    if(dynamic_exec_seen || !code_ready) {
         int ok=runtime_request_guest_stop();
         ReleaseSRWLockExclusive(&code_lock);
         return ok;
