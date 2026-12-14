@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -57,7 +58,11 @@ uint64_t runtime_process_time_counter(void);
 uint64_t runtime_tsc_frequency(void);
 uint64_t runtime_read_tsc(void);
 int32_t* runtime_errno(void);
+#ifdef GOW3_EMBEDDED_HOST
+int runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
+#else
 void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
+#endif
 // runtime.c: exit counters (and the ISA site report), as on the guest's own exit
 void runtime_report(void);
 #ifdef GOW3_EMBEDDED_HOST
@@ -119,6 +124,9 @@ public:
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
     rasterizer = rasterizer_;
     // Existing guest mappings are replayed by the runtime when hooks are installed.
+#ifdef GOW3_EMBEDDED_HOST
+    const int registered=
+#endif
     runtime_memory_set_gpu_hooks(
         [](uintptr_t address, uint64_t size) {
             auto* r = Memory::Instance()->GetRasterizer();
@@ -129,6 +137,12 @@ void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
         [](uintptr_t address, uint64_t size) {
             Memory::Instance()->GetRasterizer()->InvalidateMemory(address, size);
         });
+#ifdef GOW3_EMBEDDED_HOST
+    if(!registered) {
+        rasterizer=nullptr;
+        throw std::runtime_error("GPU memory hook registration failed");
+    }
+#endif
 }
 void MemoryManager::InvalidateMemory(VAddr address, u64 size) {
     if (rasterizer) rasterizer->InvalidateMemory(address, size);
