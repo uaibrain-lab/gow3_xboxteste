@@ -65,10 +65,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
+#ifndef GOW3_EMBEDDED_HOST
     if (!EmulatorSettings.IsNullGPU()) {
         liverpool->BindRasterizer(this);
     }
     memory->SetRasterizer(this);
+#endif
 
     GpuProfiler::Init(instance, scheduler);
     if (DrawPipeWanted()) {
@@ -81,6 +83,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+#ifdef GOW3_EMBEDDED_HOST
+    // Do not publish Liverpool's pointer until all preceding construction
+    // and the checked memory-hook installation have succeeded.
+    memory->SetRasterizer(this);
+    if (!EmulatorSettings.IsNullGPU()) liverpool->BindRasterizer(this);
+#endif
     g_report_rasterizer.store(this, std::memory_order_release);
 }
 
