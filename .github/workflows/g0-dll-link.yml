@@ -45,6 +45,10 @@ jobs:
           & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
           $env:PATH="$vs/VC/Tools/Llvm/x64/bin;$vs/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin;C:/Program Files/CMake/bin;C:/Program Files/Ninja;$env:PATH"
           cmake -S xbox -B xbox/.local/g0-link -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGOW3_BUILD_GRAPHICS=ON -DGOW3_LINK_RENDERER=ON -DGOW3_EMBEDDED_HOST=ON -DGOW3_EMBEDDED_DLL=ON -DGOW3_EXPERIMENTAL_NX_STOP=ON -DGOW3_LINK_ONLY_VALIDATION=ON
+          # Run the actual embedded semaphore implementation before the expensive renderer link.
+          cmake --build xbox/.local/g0-link --target gow3-sema-embedded-test --parallel 4
+          $env:PATH="$(Resolve-Path xbox/.local/deps/libwinpthread/bin);$env:PATH"
+          & xbox/.local/g0-link/gow3-sema-embedded-test.exe
           cmake --build xbox/.local/g0-link --target gow3_uwp --parallel 4
           $dll = Get-Item xbox/.local/g0-link/uaibrain_gow3_embedded.dll
           dumpbin /exports $dll.FullName
