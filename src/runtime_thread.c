@@ -341,16 +341,33 @@ int runtime_thread_attach_main_checked(void) {
  * guest frames and after their final guest callback. No guest destructors are
  * run here: a caller that owns guest pthread keys must run them beforehand.
  * Retain the record until all guest/HLE references are gone. */
+#ifdef GOW3_EMBEDDED_HOST
+/* A natural guest exit with held non-robust locks cannot safely continue
+ * gameplay: the owner is about to disappear. Publish failure and stop
+ * before attempting owner-only cleanup, never silently unlock a live game. */
+static int cleanup_current_guest_locks(void) {
+    if(!runtime_guest_stop_requested() &&
+       (runtime_mutex_has_held_current() || runtime_rwlock_has_held_current())) {
+        fputs("STOP: guest thread returned with outstanding locks\n",stderr);
+        runtime_guest_fault_publish(-25);
+        runtime_request_guest_stop();
+    }
+    if(!runtime_guest_stop_requested()) return 1;
+    const int mutex_ok=runtime_mutex_release_held_current();
+    const int rwlock_ok=runtime_rwlock_release_held_current();
+    if(!mutex_ok || !rwlock_ok) {
+        fprintf(stderr,"STOP: guest owner lock cleanup failed (mutex=%d rwlock=%d)\n",mutex_ok,rwlock_ok);
+        return 0;
+    }
+    return 1;
+}
+#endif
 int runtime_thread_detach_host_current(void) {
     GuestThread *t=current;
     if (!t) return 1;
     if (!t->host_owned) return 0;
 #ifdef GOW3_EMBEDDED_HOST
-    if (runtime_guest_stop_requested()) {
-        const int mutex_ok=runtime_mutex_release_held_current();
-        const int rwlock_ok=runtime_rwlock_release_held_current();
-        if(!mutex_ok || !rwlock_ok) return 0;
-    }
+    if(!cleanup_current_guest_locks()) return 0;
 #endif
     if (tls_slot!=TLS_OUT_OF_INDEXES && !TlsSetValue(tls_slot,NULL)) return 0;
     runtime_thread_release_module_tls_current();
@@ -644,20 +661,19 @@ static void *host_start(void *p) {
 #endif
 #ifdef GOW3_UWP
 #ifdef GOW3_EMBEDDED_HOST
-    if (runtime_guest_stop_requested()) {
-        const int mutex_ok=runtime_mutex_release_held_current();
-        const int rwlock_ok=runtime_rwlock_release_held_current();
-        if(!mutex_ok || !rwlock_ok) {
-            // Do not abandon the second lock class on the first failure.
-            // Native exit alone still does not prove a clean drain.
-            fprintf(stderr,"STOP: guest worker lock release failed (mutex=%d rwlock=%d)\n",mutex_ok,rwlock_ok);
-            return t->result;
-        }
-    }
+    if(!cleanup_current_guest_locks()) return t->result;
 #endif
     runtime_thread_release_module_tls_current();
     /* TCB remains valid until every guest/HLE user has drained. */
+#ifdef GOW3_EMBEDDED_HOST
+    if(current && tls_slot!=TLS_OUT_OF_INDEXES && !TlsSetValue(tls_slot,NULL)) {
+        fputs("STOP: guest worker TLS clear failed\n",stderr);
+        runtime_guest_fault_publish(-26);
+        return t->result; // no false finished/drained publication
+    }
+#else
     if (tls_slot!=TLS_OUT_OF_INDEXES) TlsSetValue(tls_slot,NULL);
+#endif
     current=NULL;
 #endif
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
