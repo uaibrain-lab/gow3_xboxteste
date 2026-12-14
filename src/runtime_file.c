@@ -882,8 +882,8 @@ static int64_t do_truncate_impl(const char *guest,int64_t length) {
     if(length<0) return -EINVAL;
     if (game_path(guest)) return -EROFS;
     char path[1024];
-    int e=translate_access(guest,path,sizeof(path),1);
-    if (e) return -e;
+    int access_error=translate_access(guest,path,sizeof(path),1);
+    if (access_error) return -access_error;
 #ifdef _WIN32
     int h=open(path,O_RDWR|O_BINARY);
     if (h<0) return -errno;
