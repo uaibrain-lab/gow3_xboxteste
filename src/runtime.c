@@ -83,6 +83,23 @@ int runtime_request_guest_stop(void) {
     runtime_thread_close_guest_admission();
     return runtime_sema_request_stop();
 }
+/* Cooperative terminal safe point. Only call from a direct guest leaf
+ * import after releasing its host resources. Never jump through an HLE
+ * owner's frame: nested callbacks return through their own boundary first.
+ * Do not record a successful process exit here: a concurrent real guest
+ * fault must retain its independent status. */
+void runtime_guest_stop_poll_safe(void) {
+    if(!runtime_guest_stop_requested() || !runtime_thread_self() ||
+       runtime_fault_recover || !runtime_memory_fault_boundary_safe()) return;
+    if(callback_boundary) {
+        if(callback_boundary->armed) runtime_guest_callback_exit();
+        return;
+    }
+    gow3_probe_exit_main(0);
+    runtime_thread_exit_guest_current(NULL);
+    /* No proven guest boundary: return the import's normal cancellation
+     * result instead of aborting the shared host process. */
+}
 /* The coordinator serializes all callers and publishes Idle only after
  * every rearm stage and guest-admission operation succeeded. */
 void runtime_guest_stop_clear_quiescent(void) {
