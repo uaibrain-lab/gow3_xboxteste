@@ -265,7 +265,7 @@ void Liverpool::Process(std::stop_token stoken) {
         while (num_submits || num_commands) {
             ProcessCommands();
 
-            curr_qid = (curr_qid + 1) % num_mapped_queues;
+            curr_qid = (curr_qid + 1) % num_mapped_queues.load(std::memory_order_acquire);
 
             auto& queue = mapped_queues[curr_qid];
 
@@ -1893,13 +1893,14 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
             draw_prep->Enqueue(seq, std::move(prep_submission));
         }
         auto task = ProcessGraphics(dcb, ccb, seq);
+        // Publish queue entry and accounting before the consumer can
+        // obtain queue.m_access. Otherwise it can pop and decrement first.
+        std::scoped_lock lk{submit_mutex};
         queue.submits.emplace(task.handle);
+        ++num_submits;
+        work_retired = false;
+        submit_cv.notify_one();
     }
-
-    std::scoped_lock lk{submit_mutex};
-    ++num_submits;
-    work_retired = false;
-    submit_cv.notify_one();
 }
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
@@ -1910,14 +1911,13 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     const auto& task = ProcessCompute(acb, vqid);
     {
         std::scoped_lock lock{queue.m_access};
+        std::scoped_lock lk{submit_mutex};
         queue.submits.emplace(task.handle);
+        num_mapped_queues.store(std::max(num_mapped_queues.load(), gnm_vqid + 1));
+        ++num_submits;
+        work_retired = false;
+        submit_cv.notify_one();
     }
-
-    std::scoped_lock lk{submit_mutex};
-    num_mapped_queues = std::max(num_mapped_queues, gnm_vqid + 1);
-    ++num_submits;
-    work_retired = false;
-    submit_cv.notify_one();
 }
 
 } // namespace AmdGpu
