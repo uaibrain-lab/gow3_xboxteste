@@ -548,34 +548,52 @@ static ABI int32_t direct_map_named(void **out, uint64_t size, int prot, int fla
                                     uint64_t alignment, const char *name) {
     (void)name; return direct_map(out,size,prot,flags,physical,alignment);
 }
-static int32_t unmap_locked(uintptr_t start, uint64_t size) {
+static int32_t unmap_locked(uintptr_t start, uint64_t size,int notify) {
     if (start%PAGE || !size || start<USER_MIN || start>=USER_MAX ||
         size>USER_MAX-start) return INVALID;
     uint64_t end=start+align_up(size,PAGE);
     if(end>USER_MAX) return INVALID;
     if(vma_reserve(2)) return NO_MEMORY;
-    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
-        if (vmas[i].kind!=KIND_RESERVED) {
-            uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
-            queue_hook(HOOK_UNMAP,a,b-a);
-        }
+    /* Reserve notification capacity before destructive VM changes. */
+    if(notify && hook_unmap) {
+        size_t needed=0;
+        for(size_t i=vma_index(start);i<vma_count && vmas[i].start<end;++i)
+            if(vmas[i].kind!=KIND_RESERVED) ++needed;
+        if(needed>sizeof(pending)/sizeof(*pending)-pending_count) return NO_MEMORY;
+    }
+#ifdef GOW3_UWP
+    /* One journal for the full interval, not independent transactions
+     * whose earlier successes would survive a later VMA failure. */
+    if(host_unmap(start,end-start)) return INVALID;
+#else
     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i) {
         uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
         if (host_unmap(a,b-a)) return INVALID;
     }
+#endif
+    if(notify) for(size_t i=vma_index(start);i<vma_count && vmas[i].start<end;++i)
+        if(vmas[i].kind!=KIND_RESERVED) {
+            uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
+            queue_hook(HOOK_UNMAP,a,b-a);
+        }
     drop_range(start,end);
     return 0;
 }
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
-    /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap). */
-    if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
+    /* Reject malformed input before informing the GPU. Keep its early
+     * unmap notification for valid ranges, as in shadPS4. */
+    const uintptr_t start=(uintptr_t)address;
+    if(start%PAGE || !size || start<USER_MIN || start>=USER_MAX ||
+       size>USER_MAX-start || align_up(size,PAGE)>USER_MAX-start) return INVALID;
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_stop_exec_revoked()) return INVALID;
+#endif
+    if(hook_unmap) hook_unmap(start,align_up(size,PAGE));
     write_lock();
-    size_t before=pending_count;
 #ifdef GOW3_EMBEDDED_HOST
     if(runtime_stop_exec_revoked()) { write_unlock(); return INVALID; }
 #endif
-    int32_t result=unmap_locked((uintptr_t)address,size);
-    pending_count=before; /* already notified above */
+    int32_t result=unmap_locked(start,size,0); /* already notified above */
     write_unlock();
     return result;
 }
@@ -602,7 +620,7 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         uint64_t length=v.end-v.start;
         if (v.kind==KIND_DIRECT && v.phys<start+size && start<v.phys+length) {
             uint64_t a=v.phys>start ? v.phys : start, b=v.phys+length<start+size ? v.phys+length : start+size;
-            int32_t result=unmap_locked(v.start+(a-v.phys),b-a);
+            int32_t result=unmap_locked(v.start+(a-v.phys),b-a,1);
             if(result) { write_unlock(); flush_hooks(); return result; }
             i=vma_index(v.start);
             continue;

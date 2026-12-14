@@ -333,9 +333,11 @@ static int uwp_attach(UwpPage *page,uint64_t offset,int pageable,const int prot[
     if(page->kind==2 && !uwp_try_apply_protection(page)) return -1;
     return 0;
 }
-static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64_t offset) {
-    if(!reserved && (offset>=POOL_SIZE+FLEX_SPAN || size>POOL_SIZE+FLEX_SPAN-offset || pool())) return -1;
-    if(uwp_reserve(address,size)) return -1;
+static int uwp_replace_range(uintptr_t address,uint64_t size,int prot,int reserved,uint64_t offset,int unmap_only) {
+    if(!size || address%PAGE || size%PAGE || address<USER_MIN || address>=USER_MAX || size>USER_MAX-address)
+        return -1;
+    if(!reserved && (offset%PAGE || offset>=POOL_SIZE+FLEX_SPAN || size>POOL_SIZE+FLEX_SPAN-offset || pool())) return -1;
+    if(!unmap_only && uwp_reserve(address,size)) return -1;
     if(!reserved) for(uint64_t n=0;n<size;n+=PAGE) {
         UwpPhysical *p=&uwp_physical[(offset+n)/PAGE];
         if(p->references && !p->section &&
@@ -346,12 +348,13 @@ static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64
      * identity after promotion, before any destination is removed.
      * Backing remains owned by the physical table until VMA commit. */
     UwpPage *journal=NULL;
-    const size_t count=(size_t)(size/PAGE);
-    for(size_t i=0;i<count;++i) if(uwp_page(address+i*PAGE)->mapped) {
+    const size_t first=uwp_index(address),count=uwp_index(address+size)-first;
+    if(!unmap_only && count!=size/PAGE) return -1;
+    for(size_t i=0;i<count;++i) if(uwp_pages[first+i].mapped) {
         if(count>SIZE_MAX/sizeof(*journal)) return -1;
         journal=malloc(count*sizeof(*journal));
         if(!journal) return -1;
-        for(size_t j=0;j<count;++j) journal[j]=*uwp_page(address+j*PAGE);
+        memcpy(journal,uwp_pages+first,count*sizeof(*journal));
         break;
     }
     int pageable=0;
@@ -361,7 +364,7 @@ static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64
     const int permissions[4]={prot,prot,prot,prot};
     size_t processed=0;
     for(size_t i=0;i<count;++i) {
-        UwpPage *page=uwp_page(address+i*PAGE);
+        UwpPage *page=&uwp_pages[first+i];
         if(page->mapped && uwp_detach(page,2)) goto rollback;
         /* This destination has been detached (or was empty). Include it
          * even when attachment fails after publishing a partial view. */
@@ -374,21 +377,24 @@ rollback:
     /* Remove the entire newly installed prefix before restoring old
      * aliases. Never discard backing during rollback, including flex. */
     for(size_t i=processed;i>0;--i) {
-        UwpPage *page=uwp_page(address+(i-1)*PAGE);
+        UwpPage *page=&uwp_pages[first+i-1];
         if(page->mapped && uwp_detach(page,2)) uwp_fail("replacement rollback detach",page->address);
     }
     if(journal) for(size_t i=0;i<processed;++i) if(journal[i].mapped) {
-        UwpPage *page=uwp_page(address+i*PAGE);
+        UwpPage *page=&uwp_pages[first+i];
         if(uwp_attach(page,journal[i].physical,journal[i].pageable,journal[i].protection))
             uwp_fail("replacement rollback restore",page->address);
     }
     free(journal);
     return -1;
 }
+static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64_t offset) {
+    return uwp_replace_range(address,size,prot,reserved,offset,0);
+}
 static int host_unmap(uintptr_t address,uint64_t size) {
-    /* Same transaction with no replacement mapping. Caller has not
-     * erased the VMA yet, so failure must leave prior ownership intact. */
-    return host_map(address,size,0,1,0);
+    /* Existing tracked pages only: never reserve previously empty holes
+     * merely because an unmap spans them. */
+    return uwp_replace_range(address,size,0,1,0,1);
 }
 extern uint64_t runtime_disabled_optimizations;
 // The 4 KiB pages of one 16 KiB page are one host region (committed or mapped as a whole), so they
