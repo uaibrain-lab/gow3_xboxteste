@@ -15,7 +15,7 @@ static _Thread_local Gow3GuestBoundary *boundary;
 static volatile LONG stopped, returned, inside;
 static HANDLE ready;
 static CRITICAL_SECTION host_lock;
-static unsigned char *code;
+static unsigned char *code, *entry_code;
 static int callback_case;
 __thread sigjmp_buf *runtime_fault_recover;
 void runtime_guest_stop_publish(void) { InterlockedExchange(&stopped,1); }
@@ -41,7 +41,7 @@ static DWORD WINAPI worker(void *arg) {
     if(!spartanport_setjmp(b.jump)) {
         SetEvent(ready);
         InterlockedExchange(&inside,1);
-        ((void (ABI *)(void))code)();
+        ((void (ABI *)(void))entry_code)();
         boundary=NULL;
         LeaveCriticalSection(&host_lock);
         return 2; // the synthetic guest cannot naturally return
@@ -55,19 +55,21 @@ static DWORD WINAPI worker(void *arg) {
     InterlockedExchange(&returned,1);
     return 0;
 }
-static int run_case(int nested) {
+static int run_case(int nested,int cross_page) {
     callback_case=nested;
     InterlockedExchange(&stopped,0);
     InterlockedExchange(&returned,0);
     InterlockedExchange(&inside,0);
     ready=CreateEventW(NULL,TRUE,FALSE,NULL);
-    code=VirtualAlloc(NULL,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    const size_t bytes=cross_page ? 8192 : 4096;
+    code=VirtualAlloc(NULL,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     if(!ready || !code) return 0;
-    code[0]=0xeb; code[1]=0xfe; // local infinite loop
+    entry_code=code+(cross_page ? 4095 : 0);
+    entry_code[0]=0xeb; entry_code[1]=0xfe; // local infinite loop
     DWORD old;
-    if(!VirtualProtect(code,4096,PAGE_EXECUTE_READ,&old) ||
-       !FlushInstructionCache(GetCurrentProcess(),code,4096) ||
-       !runtime_stop_register_exec(code,4096)) return 0;
+    if(!VirtualProtect(code,bytes,PAGE_EXECUTE_READ,&old) ||
+       !FlushInstructionCache(GetCurrentProcess(),code,bytes) ||
+       !runtime_stop_register_exec(code,bytes)) return 0;
     runtime_stop_publish_code();
     PVOID veh=AddVectoredExceptionHandler(1,handler);
     if(!veh || !runtime_stop_begin_mutation()) return 0;
@@ -118,7 +120,7 @@ static int partial_case(void) {
 }
 int main(void) {
     InitializeCriticalSection(&host_lock);
-    if(!run_case(0) || !run_case(1) || !partial_case()) {
+    if(!run_case(0,0) || !run_case(1,0) || !run_case(0,1) || !run_case(1,1) || !partial_case()) {
         fputs("NX stop test failed\n",stderr);
         return 1;
     }
