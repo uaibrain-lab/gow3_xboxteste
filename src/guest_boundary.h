@@ -17,6 +17,7 @@ int runtime_guest_callback_push(Gow3GuestBoundary *boundary);
 int runtime_guest_callback_arm(Gow3GuestBoundary *boundary);
 void runtime_guest_callback_pop(Gow3GuestBoundary *boundary);
 unsigned long long *runtime_guest_callback_target(void);
+int runtime_guest_callback_active(void);
 /* Explicit process/thread exit from a nested callback. Returns only if none. */
 void runtime_guest_callback_exit(void);
 int runtime_guest_stop_requested(void);
