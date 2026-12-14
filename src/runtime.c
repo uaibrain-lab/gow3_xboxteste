@@ -26,6 +26,7 @@ void runtime_guest_callback_pop(Gow3GuestBoundary *boundary) {
     boundary->armed=0;
     callback_boundary=boundary->previous;
 }
+int runtime_guest_callback_active(void) { return callback_boundary!=NULL; }
 unsigned long long *runtime_guest_callback_target(void) {
     return callback_boundary && callback_boundary->armed ? callback_boundary->jump : NULL;
 }
