@@ -393,20 +393,28 @@ static void uwp_memory_report(void) {
 /* Terminal cleanup of the UWP guest windows, after the guest, renderer,
  * callback producers and pager have all stopped. Unlike host_unmap, this
  * discards snapshots and swap contents; these are not persistent saves.
- * On error retain bookkeeping and refuse retry/re-entry: the host must
- * not reuse a partially dismantled runtime. */
-/* A failed partial teardown stays terminal. Only a fully successful
- * release can be reset for the next session. */
+ * On error retain bookkeeping. Retry only tracked, unfinished releases;
+ * the host must not re-enter a partially dismantled runtime. */
 static enum { UWP_WINDOWS_ACTIVE, UWP_WINDOWS_RELEASING, UWP_WINDOWS_RELEASED } uwp_windows_state;
+/* Monotonic terminal progress. In particular never query a successfully
+ * released address again: a host allocation may now occupy that address. */
+static size_t uwp_release_page_cursor,uwp_release_reservation_cursor;
+static unsigned uwp_release_subpage_cursor;
+static uintptr_t uwp_release_until;
 static int uwp_release_windows(void) {
     if(uwp_windows_state==UWP_WINDOWS_RELEASED) return 1;
-    if(uwp_windows_state!=UWP_WINDOWS_ACTIVE) return 0;
-    uwp_windows_state=UWP_WINDOWS_RELEASING;
+    if(uwp_windows_state==UWP_WINDOWS_ACTIVE) {
+        uwp_release_page_cursor=uwp_release_reservation_cursor=0;
+        uwp_release_subpage_cursor=0;
+        uwp_release_until=0;
+        uwp_windows_state=UWP_WINDOWS_RELEASING;
+    }
+    if(uwp_windows_state!=UWP_WINDOWS_RELEASING) return 0;
     /* Convert mapped/private replacements back into their own placeholders.
      * In particular, do not call uwp_detach: it can write swap and terminate
      * the process on failure. */
-    for(size_t i=0;i<uwp_count;++i) {
-        UwpPage *page=&uwp_pages[i];
+    for(;uwp_release_page_cursor<uwp_count;++uwp_release_page_cursor) {
+        UwpPage *page=&uwp_pages[uwp_release_page_cursor];
         if(page->kind==2) {
             if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)page->address,MEM_PRESERVE_PLACEHOLDER)) return 0;
         } else if(page->kind==3||page->kind==4) {
@@ -423,11 +431,11 @@ static int uwp_release_windows(void) {
     /* Reservations include both large untouched runs and individually split
      * 4 KiB placeholders. Release each actual allocation exactly once.
      * Refuse to touch a region outside the recorded guest page table. */
-    uintptr_t released_until=0;
-    for(size_t i=0;i<uwp_count;++i) {
-        for(unsigned sub=0;sub<4;++sub) {
-            uintptr_t at=uwp_pages[i].address+sub*4096;
-            if(at<released_until) continue;
+    for(;uwp_release_reservation_cursor<uwp_count;++uwp_release_reservation_cursor) {
+        size_t i=uwp_release_reservation_cursor;
+        for(;uwp_release_subpage_cursor<4;++uwp_release_subpage_cursor) {
+            uintptr_t at=uwp_pages[i].address+uwp_release_subpage_cursor*4096;
+            if(at<uwp_release_until) continue;
             MEMORY_BASIC_INFORMATION info;
             if(!VirtualQuery((void *)at,&info,sizeof(info)) ||
                info.State!=MEM_RESERVE || (uintptr_t)info.BaseAddress!=at ||
@@ -439,8 +447,9 @@ static int uwp_release_windows(void) {
             for(uintptr_t check=at&~(uintptr_t)(PAGE-1);check<end;check+=PAGE,++j)
                 if(j>=uwp_count||uwp_pages[j].address!=check) return 0;
             if(!VirtualFree((void *)at,0,MEM_RELEASE)) return 0;
-            released_until=end;
+            uwp_release_until=end;
         }
+        uwp_release_subpage_cursor=0;
     }
     if(uwp_physical) for(uint64_t i=0;i<(POOL_SIZE+FLEX_SPAN)/PAGE;++i) {
         UwpPhysical *physical=&uwp_physical[i];
@@ -468,6 +477,9 @@ static int uwp_release_windows(void) {
     free(uwp_pages); uwp_pages=NULL;
     uwp_count=uwp_capacity=0;
     uwp_swap_frame_count=uwp_swap_disk_pages=uwp_swap_views=0;
+    uwp_release_page_cursor=uwp_release_reservation_cursor=0;
+    uwp_release_subpage_cursor=0;
+    uwp_release_until=0;
     uwp_windows_state=UWP_WINDOWS_RELEASED;
     return 1;
 }

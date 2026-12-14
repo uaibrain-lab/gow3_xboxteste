@@ -999,6 +999,8 @@ int runtime_memory_reset_guest_windows_quiescent(void) {
     write_lock();
     uwp_commit_acquire();
     int ok=uwp_windows_state==UWP_WINDOWS_RELEASED &&
+           !uwp_release_page_cursor && !uwp_release_reservation_cursor &&
+           !uwp_release_subpage_cursor && !uwp_release_until &&
            uwp_pager_closed && !uwp_swap_started &&
            !uwp_physical && !uwp_pages && !uwp_count && !uwp_capacity &&
            !uwp_swap_alias && !uwp_swap_section && !uwp_swap_frames &&
