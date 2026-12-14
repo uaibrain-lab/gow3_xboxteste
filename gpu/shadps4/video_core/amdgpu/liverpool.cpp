@@ -543,7 +543,7 @@ bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
 Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_ENTER(ccb_task_name);
 
-    while (!ccb.empty()) {
+    while (!ccb.empty() && !DiscardGuestPackets()) {
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
@@ -584,7 +584,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         case PM4ItOpcode::WaitOnDeCounterDiff: {
             const auto diff = it_body[0];
             SpinWatch watch;
-            while ((cblock.de_count - cblock.ce_count) >= diff) {
+            while ((cblock.de_count - cblock.ce_count) >= diff && !DiscardGuestPackets()) {
                 watch.Check("constant engine, draw engine counter", [&](char* out, size_t size) {
                     std::snprintf(out, size, "de %u, ce %u, waits for a difference below %u",
                                   u32(cblock.de_count), u32(cblock.ce_count), u32(diff));
@@ -603,6 +603,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
                 YIELD_CE();
                 RESUME_CE(task);
             }
+            task.handle.destroy();
             break;
         }
         default:
@@ -863,7 +864,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     }
     static const bool dcb_stats = EmulatorSettingsImpl::Flag("SPARTAN_DCB_STATS", false);
     const int dcb_depth = g_dcb_depth;
-    if (dcb_stats) {
+    if (dcb_stats && !DiscardGuestPackets()) {
         ScanDcb(dcb, dcb_depth);
     }
 
@@ -873,14 +874,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     // CE task should be moved into more global scope
     Task ce_task{};
 
-    if (!ccb.empty()) {
+    if (!ccb.empty() && !DiscardGuestPackets()) {
         // In case of CCB provided kick off CE asap to have the constant heap ready to use
         ce_task = ProcessCeUpdate(ccb);
         RESUME_GFX(ce_task);
     }
 
     const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
-    while (!dcb.empty()) {
+    while (!dcb.empty() && !DiscardGuestPackets()) {
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
@@ -1350,14 +1351,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     mem_semaphore->Signal();
                 } else {
                     SpinWatch watch;
-                    while (!mem_semaphore->Signaled()) {
+                    while (!mem_semaphore->Signaled() && !DiscardGuestPackets()) {
                         watch.Check("graphics semaphore", [&](char* out, size_t size) {
                             std::snprintf(out, size, "memory %#llx is 0, waits for a signal",
                                           static_cast<unsigned long long>(mem_semaphore->Address<u64>()));
                         });
                         YIELD_GFX();
                     }
-                    mem_semaphore->Decrement();
+                    if (!DiscardGuestPackets()) mem_semaphore->Decrement();
                 }
                 break;
             }
@@ -1371,7 +1372,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
                 SpinWatch watch;
-                while (!rewind->Valid()) {
+                while (!rewind->Valid() && !DiscardGuestPackets()) {
                     watch.Check("graphics rewind", [&](char* out, size_t size) {
                         std::snprintf(out, size, "packet at %p not yet marked valid by the CPU",
                                       static_cast<const void*>(rewind));
@@ -1388,12 +1389,21 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // there are no other submits to yield to we can sleep the thread
                 // instead and allow other tasks to run.
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
-                if (vo_port->IsVoLabel(wait_addr) &&
+                if (vo_port && vo_port->IsVoLabel(wait_addr) &&
                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
                     if (rasterizer) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                     }
+#ifdef GOW3_EMBEDDED_HOST
+                    // Poll terminal cancellation if the presenter never signals.
+                    {
+                        std::unique_lock label_lock{vo_port->vo_mutex};
+                        while (!DiscardGuestPackets() && !wait_reg_mem->Test(regs.reg_array))
+                            vo_port->vo_cv.wait_for(label_lock,std::chrono::milliseconds(20));
+                    }
+#else
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+#endif
                     break;
                 }
                 // spartanport: a fence handed to the draw recording thread counts as written: that
@@ -1408,7 +1418,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // Else the value may come from a fence that thread has yet to write: let it
                 // catch up before yielding to other queues.
                 WaitWatch watch;
-                while (!wait_reg_mem->Test(regs.reg_array)) {
+                while (!wait_reg_mem->Test(regs.reg_array) && !DiscardGuestPackets()) {
                     watch.Check(wait_reg_mem, regs.reg_array, "graphics", 0);
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
@@ -1431,6 +1441,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     YIELD_GFX();
                     RESUME_GFX(task);
                 }
+                task.handle.destroy();
                 break;
             }
             case PM4ItOpcode::IncrementDeCounter: {
@@ -1439,7 +1450,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::WaitOnCeCounter: {
                 SpinWatch watch;
-                while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
+                while (ce_task.handle && !ce_task.handle.done() &&
+                       cblock.ce_count <= cblock.de_count && !DiscardGuestPackets()) {
                     watch.Check("draw engine, constant engine counter", [&](char* out, size_t size) {
                         std::snprintf(out, size, "ce %u, de %u", u32(cblock.ce_count), u32(cblock.de_count));
                     });
@@ -1530,7 +1542,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
     size_t acb_size = acb.size_bytes();
-    while (!acb.empty()) {
+    while (!acb.empty() && !DiscardGuestPackets()) {
         ProcessCommands();
         if (rasterizer) {
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute); // spartanport: compute work uses the caches
@@ -1594,6 +1606,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 YIELD_ASC(vqid);
                 RESUME_ASC(task, vqid);
             }
+            task.handle.destroy();
             break;
         }
         case PM4ItOpcode::DmaData: {
@@ -1651,7 +1664,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
             SpinWatch watch;
-            while (!rewind->Valid()) {
+            while (!rewind->Valid() && !DiscardGuestPackets()) {
                 watch.Check("compute rewind", [&](char* out, size_t size) {
                     std::snprintf(out, size, "queue %u, packet at %p not yet marked valid by the CPU", vqid,
                                   static_cast<const void*>(rewind));
@@ -1755,14 +1768,14 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 mem_semaphore->Signal();
             } else {
                 SpinWatch watch;
-                while (!mem_semaphore->Signaled()) {
+                while (!mem_semaphore->Signaled() && !DiscardGuestPackets()) {
                     watch.Check("compute semaphore", [&](char* out, size_t size) {
                         std::snprintf(out, size, "queue %u, memory %#llx is 0, waits for a signal", vqid,
                                       static_cast<unsigned long long>(mem_semaphore->Address<u64>()));
                     });
                     YIELD_ASC(vqid);
                 }
-                mem_semaphore->Decrement();
+                if (!DiscardGuestPackets()) mem_semaphore->Decrement();
             }
             break;
         }
@@ -1770,7 +1783,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             WaitWatch watch;
-            while (!wait_reg_mem->Test(regs.reg_array)) {
+            while (!wait_reg_mem->Test(regs.reg_array) && !DiscardGuestPackets()) {
                 watch.Check(wait_reg_mem, regs.reg_array, "compute", vqid);
                 YIELD_ASC(vqid);
             }
@@ -1805,6 +1818,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                             static_cast<u32>(opcode), header->type3.NumWords());
         }
 
+        // Do not advertise discarded compute packets as executed to the guest.
+        if (DiscardGuestPackets()) break;
         acb = NextPacket(acb, next_dw_off);
 
         if constexpr (!is_indirect) {
