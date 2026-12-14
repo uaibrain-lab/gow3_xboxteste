@@ -63,6 +63,8 @@ void runtime_report(void);
 #ifdef GOW3_EMBEDDED_HOST
 int runtime_memory_clear_gpu_hooks_quiescent(void);
 int runtime_request_guest_stop(void);
+int runtime_guest_stop_requested(void);
+int runtime_thread_all_drained(void);
 #endif
 }
 
@@ -394,6 +396,13 @@ extern "C" int spartanportgpu_stop_window_pump(void) {
 // quiesced. Do not call this to force an active guest to stop.
 extern "C" int spartanportgpu_stop_graphics_workers(void) {
     if (!g_embedded_window) return 0;
+#ifdef GOW3_EMBEDDED_HOST
+    // Only after the guest drain gate: GPU label waits may depend on a CPU
+    // thread that no longer exists. Keep actual submitted GPU work, draw
+    // retirement and deferred copies on their normal completion path.
+    if(!runtime_guest_stop_requested() || !runtime_thread_all_drained()) return 0;
+    if(liverpool) liverpool->CancelGuestPacketsForHost();
+#endif
     if (liverpool && (!liverpool->IsGpuIdle() || liverpool->PendingCommands())) return 0;
     Libraries::VideoOut::StopPresentationForHost();
     if (liverpool && (!liverpool->IsGpuIdle() || liverpool->PendingCommands())) return 0;
