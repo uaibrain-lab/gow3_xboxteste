@@ -435,6 +435,50 @@ static int host_unmap(uintptr_t address,uint64_t size) {
      * merely because an unmap spans them. */
     return uwp_replace_range(address,size,0,1,0,1);
 }
+/* Physical release may affect aliases in disjoint virtual ranges.
+ * Journal all of them before touching any mapping. The caller owns the
+ * VM write lock and has preflighted VMA/block metadata. */
+static int uwp_unmap_physical(uint64_t start,uint64_t size) {
+    typedef struct { size_t index; uint64_t physical; int protection[4],pageable; } Undo;
+    const uint64_t end=start+size;
+    size_t count=0,private_pages=0;
+    for(size_t i=0;i<uwp_count;++i) {
+        UwpPage *p=&uwp_pages[i];
+        if(!p->mapped || p->physical<start || p->physical>=end) continue;
+        ++count;
+        if(p->kind==1 && p->committed && !uwp_physical[p->physical/PAGE].pinned)
+            ++private_pages;
+    }
+    if(!count) return 0;
+    if(count>SIZE_MAX/sizeof(Undo)) return -1;
+    Undo *journal=malloc(count*sizeof(*journal));
+    if(!journal) return -1;
+    size_t j=0;
+    for(size_t i=0;i<uwp_count;++i) {
+        UwpPage *p=&uwp_pages[i];
+        if(!p->mapped || p->physical<start || p->physical>=end) continue;
+        journal[j]=(Undo){.index=i,.physical=p->physical,.pageable=p->pageable};
+        memcpy(journal[j++].protection,p->protection,sizeof(p->protection));
+    }
+    const int preserve=private_pages>(UINT64_C(16)<<20)/PAGE &&
+                       !uwp_swap_eviction_failed && uwp_swap_open() ? 3 : 2;
+    size_t done=0;
+    for(;done<count;++done)
+        if(uwp_detach(&uwp_pages[journal[done].index],preserve)) break;
+    if(done!=count) {
+        /* No allocation block or VMA has been removed. Reattach all
+         * previously detached aliases, using the retained backing. */
+        for(size_t i=0;i<done;++i) {
+            UwpPage *p=&uwp_pages[journal[i].index];
+            if(uwp_attach(p,journal[i].physical,journal[i].pageable,journal[i].protection))
+                uwp_fail("physical release rollback restore",p->address);
+        }
+        free(journal);
+        return -1;
+    }
+    free(journal);
+    return 0;
+}
 extern uint64_t runtime_disabled_optimizations;
 // The 4 KiB pages of one 16 KiB page are one host region (committed or mapped as a whole), so they
 // take one query and one protection change: the GPU's page tracking unprotects 256 KiB windows here

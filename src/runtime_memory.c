@@ -679,6 +679,47 @@ static int32_t direct_release_transaction(uint64_t start, uint64_t size) {
     }
     if(splits>free_slots) { write_unlock(); return NO_SPACE; }
     /* Mappings of released physical pages disappear with them. */
+#ifdef GOW3_UWP
+    /* Prepare every affected VMA intersection before releasing any
+     * alias. No independent interval commits and no hook for an
+     * interval whose host transaction failed. */
+    size_t count=0;
+    for(size_t i=0;i<vma_count;++i) {
+        Vma v=vmas[i];
+        if(v.kind==KIND_DIRECT && v.phys<start+size && start<v.phys+v.end-v.start)
+            ++count;
+    }
+    PendingHook local[16], *ranges=local;
+    if(count>16) {
+        if(count>SIZE_MAX/sizeof(*ranges) || !(ranges=malloc(count*sizeof(*ranges)))) {
+            write_unlock(); return NO_MEMORY;
+        }
+    }
+    if(count>SIZE_MAX/2 || vma_reserve(2*count) ||
+       (hook_unmap && !reserve_hooks(count))) {
+        if(ranges!=local) free(ranges);
+        write_unlock(); return NO_MEMORY;
+    }
+    size_t j=0;
+    for(size_t i=0;i<vma_count;++i) {
+        Vma v=vmas[i];
+        uint64_t length=v.end-v.start;
+        if(v.kind==KIND_DIRECT && v.phys<start+size && start<v.phys+length) {
+            uint64_t a=v.phys>start?v.phys:start;
+            uint64_t b=v.phys+length<start+size?v.phys+length:start+size;
+            ranges[j++]=(PendingHook){HOOK_UNMAP,v.start+a-v.phys,b-a};
+        }
+    }
+    if(uwp_unmap_physical(start,size)) {
+        if(ranges!=local) free(ranges);
+        write_unlock(); return INVALID;
+    }
+    for(size_t i=0;i<count;++i) {
+        drop_range(ranges[i].address,ranges[i].address+ranges[i].size);
+        queue_hook(HOOK_UNMAP,ranges[i].address,ranges[i].size);
+    }
+    if(ranges!=local) free(ranges);
+#else
     for (size_t i=0; i<vma_count;) {
         Vma v=vmas[i];
         uint64_t length=v.end-v.start;
@@ -691,6 +732,7 @@ static int32_t direct_release_transaction(uint64_t start, uint64_t size) {
         }
         ++i;
     }
+#endif
     for (int i=0; i<LIMIT; ++i) {
         Block *b=&blocks[i];
         if (!b->used || b->start>=start+size || start>=b->start+b->size) continue;
