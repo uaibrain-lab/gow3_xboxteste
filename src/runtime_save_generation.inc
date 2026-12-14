@@ -4,6 +4,7 @@
  * Included from runtime_savedata.c after its checked file helpers. */
 typedef struct {
     char data[700],meta[700],marker[700],generation[700],id[32];
+    HANDLE writer;
 } SaveGeneration;
 
 static int save_join(char *out,size_t cap,const char *a,const char *b) {
@@ -60,6 +61,59 @@ static int save_generation_resolve(const char *base,const char *name,SaveGenerat
            (a&FILE_ATTRIBUTE_DIRECTORY) && (b&FILE_ATTRIBUTE_DIRECTORY) &&
            !(a&FILE_ATTRIBUTE_REPARSE_POINT) && !(b&FILE_ATTRIBUTE_REPARSE_POINT) ? 1 : -1;
 }
+/* Exclusive catalog ownership covers staging, publication and recovery.
+ * A process crash closes the handle; no PID/time heuristics are needed. */
+static HANDLE save_writer_lock(const char *parent) {
+    char path[700]; wchar_t wide[700];
+    if(!save_join(path,sizeof(path),parent,"writer.lock") ||
+       !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,700)) return NULL;
+    CREATEFILE2_EXTENDED_PARAMETERS params={0};
+    params.dwSize=sizeof(params);
+    params.dwFileAttributes=FILE_ATTRIBUTE_NORMAL;
+    params.dwFileFlags=FILE_FLAG_OPEN_REPARSE_POINT;
+    HANDLE h=CreateFile2FromAppW(wide,GENERIC_READ|GENERIC_WRITE,0,OPEN_ALWAYS,&params);
+    if(h==INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    if(!GetFileInformationByHandle(h,&info) ||
+       (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))) {
+        CloseHandle(h); return NULL;
+    }
+    return h;
+}
+static void save_writer_unlock(SaveGeneration *g) {
+    if(g->writer) { CloseHandle(g->writer); g->writer=NULL; }
+}
+/* Only stages explicitly marked pending and never prepared for
+ * publication can be removed. Older versions without this protocol,
+ * and every potentially committed generation, remain untouched. */
+static void save_cleanup_pending(const char *parent,const char *current) {
+    char pattern[700];
+    if(!save_join(pattern,sizeof(pattern),parent,"g-*")) return;
+    WIN32_FIND_DATAA entry;
+    HANDLE find=FindFirstFileA(pattern,&entry);
+    if(find==INVALID_HANDLE_VALUE) return;
+    do {
+        if(!save_generation_id(entry.cFileName) || !_stricmp(entry.cFileName,current) ||
+           !(entry.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ||
+           (entry.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        char gen[700],pending[700],intent[700];
+        if(!save_join(gen,sizeof(gen),parent,entry.cFileName) ||
+           !save_join(pending,sizeof(pending),gen,"stage.pending") ||
+           !save_join(intent,sizeof(intent),gen,"publish.intent")) continue;
+        DWORD a=GetFileAttributesA(pending);
+        if(a==INVALID_FILE_ATTRIBUTES || (a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) continue;
+        if(GetFileAttributesA(intent)!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND) continue;
+        FILE *f=fopen(pending,"rb");
+        if(!f) continue;
+        char id[32]={0};
+        size_t n=fread(id,1,sizeof(id),f);
+        int valid=n==strlen(entry.cFileName) && !memcmp(id,entry.cFileName,n) && feof(f) && !ferror(f);
+        if(fclose(f)) valid=0;
+        if(valid && compat_remove_tree(gen))
+            fprintf(stderr,"Save recovery: could not remove abandoned stage %s\n",entry.cFileName);
+    } while(FindNextFileA(find,&entry));
+    FindClose(find);
+}
 /* Bounded streaming copy. Refuse reparse points rather than following
  * directory links outside the save. All created files are exclusive. */
 static int save_copy_tree(const char *source,const char *dest,unsigned depth) {
@@ -107,15 +161,27 @@ static int save_generation_prepare(const char *base,const char *name,const SaveG
     char parent[700];
     if(!save_generation_parent(base,name,parent) || make_dirs(parent) ||
        !save_join(stage->marker,sizeof(stage->marker),parent,"current")) return 0;
+    stage->writer=save_writer_lock(parent);
+    if(!stage->writer) return 0;
+    /* Re-resolve after ownership acquisition. Another process may have
+     * published since the initial catalog lookup. Never clone stale data. */
+    SaveGeneration latest;
+    int status=save_generation_resolve(base,name,&latest);
+    if(status!=exists || strcmp(latest.id,old->id) ||
+       (exists && strcmp(latest.data,old->data))) goto rejected;
+    save_cleanup_pending(parent,latest.id);
     int created=0;
     for(unsigned attempt=0;attempt<32;++attempt) {
         snprintf(stage->id,sizeof(stage->id),"g-%08lx-%08x",(unsigned long)GetCurrentProcessId(),++serial);
-        if(!save_join(stage->generation,sizeof(stage->generation),parent,stage->id)) return 0;
+        if(!save_join(stage->generation,sizeof(stage->generation),parent,stage->id)) goto rejected;
         if(!mkdir(stage->generation,0755)) { created=1; break; }
-        if(errno!=EEXIST) return 0;
+        if(errno!=EEXIST) goto rejected;
     }
-    if(!created) return 0;
-    int ok=save_join(stage->data,sizeof(stage->data),stage->generation,"data") &&
+    if(!created) goto rejected;
+    char pending[700];
+    int ok=save_join(pending,sizeof(pending),stage->generation,"stage.pending") &&
+           replace_save_file(pending,stage->id,strlen(stage->id)) &&
+           save_join(stage->data,sizeof(stage->data),stage->generation,"data") &&
            save_join(stage->meta,sizeof(stage->meta),stage->generation,"meta");
     if(ok && exists) {
         ok=save_copy_tree(old->data,stage->data,0);
@@ -129,10 +195,19 @@ static int save_generation_prepare(const char *base,const char *name,const SaveG
         Param empty={0};
         ok=!mkdir(stage->data,0755) && !mkdir(stage->meta,0755) && write_param(stage->meta,&empty);
     }
-    if(!ok) { remove_tree(stage->generation); stage->generation[0]=0; }
-    return ok;
+    if(ok) return 1;
+    remove_tree(stage->generation);
+rejected:
+    save_writer_unlock(stage);
+    stage->generation[0]=0;
+    return 0;
 }
 static int save_generation_publish(const SaveGeneration *stage) {
-    return stage->generation[0] && save_generation_id(stage->id) &&
+    char intent[700];
+    /* Seal before publishing. After this point even a crash with an
+     * uncertain marker replacement must retain this generation. */
+    return stage->writer && stage->generation[0] && save_generation_id(stage->id) &&
+           save_join(intent,sizeof(intent),stage->generation,"publish.intent") &&
+           replace_save_file(intent,stage->id,strlen(stage->id)) &&
            replace_save_file(stage->marker,stage->id,strlen(stage->id));
 }

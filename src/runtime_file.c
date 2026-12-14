@@ -134,7 +134,7 @@ static int mount_access_impl(const char *guest,const char *host,int read_only,in
     mounts[mount_count].save_transaction=save_transaction;
     mounts[mount_count].dirty_lease=dirty;
     snprintf(mounts[mount_count].guest,64,"%s",guest);
-    snprintf(mounts[mount_count].host,512,"%s",host);
+    snprintf(mounts[mount_count].host,sizeof(mounts[mount_count].host),"%s",host);
     mounts[mount_count].read_only=read_only;
     ++mount_count;
     pthread_mutex_unlock(&lock);

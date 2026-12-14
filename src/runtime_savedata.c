@@ -347,6 +347,7 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
 #endif
 #ifdef GOW3_EMBEDDED_HOST
         if(stages[slot].generation[0]) remove_tree(stages[slot].generation);
+        save_writer_unlock(&stages[slot]);
         memset(&stages[slot],0,sizeof(stages[slot]));
 #endif
         slots[slot].used=0;
@@ -408,6 +409,7 @@ static ABI int32_t save_umount(const MountPoint *point) {
             /* Only a stage that never published can be discarded here. */
             if(stages[slot].generation[0] && !stage_published[slot])
                 remove_tree(stages[slot].generation);
+            save_writer_unlock(&stages[slot]);
             memset(&stages[slot],0,sizeof(stages[slot]));
             stage_published[slot]=0;
             slots[slot].used=0; result=0;
@@ -494,10 +496,15 @@ static int32_t save_delete_impl(const Delete *d) {
     int exists=save_generation_resolve(base,d->dir->data,&g);
     if(exists<=0) { pthread_mutex_unlock(&lock); return exists<0 ? ERR_INTERNAL : ERR_NOT_FOUND; }
     char parent[700];
-    if(!save_generation_parent(base,d->dir->data,parent) || make_dirs(parent) ||
-       !replace_save_file(g.marker,"deleted",7)) {
+    if(!save_generation_parent(base,d->dir->data,parent) || make_dirs(parent)) {
         pthread_mutex_unlock(&lock); return ERR_INTERNAL;
     }
+    HANDLE writer=save_writer_lock(parent);
+    if(!writer) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
+    exists=save_generation_resolve(base,d->dir->data,&g);
+    int ok=exists==1 && replace_save_file(g.marker,"deleted",7);
+    CloseHandle(writer);
+    if(!ok) { pthread_mutex_unlock(&lock); return exists==0 ? ERR_NOT_FOUND : ERR_INTERNAL; }
 #else
     if (stat(host,&st)) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
     remove_tree(host);
@@ -719,6 +726,9 @@ int runtime_savedata_shutdown_quiescent(void) {
     }
     memset(slots,0,sizeof(slots));
 #ifdef GOW3_EMBEDDED_HOST
+    /* Terminal shutdown never publishes an unfinished transaction.
+     * Its explicit pending record permits safe recovery on next mount. */
+    for(int i=0;i<SLOTS;++i) save_writer_unlock(&stages[i]);
     memset(stages,0,sizeof(stages));
     memset(stage_published,0,sizeof(stage_published));
 #endif
