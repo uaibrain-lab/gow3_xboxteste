@@ -820,7 +820,11 @@ extern "C" int spartanportgpu_toggle_host_exit_menu(void);
 extern "C" int spartanportgpu_host_exit_menu_state(void);
 extern "C" void spartanportgpu_host_exit_attempt_finished(int terminal);
 extern "C" int gow3_uwp_toggle_host_exit_menu(void) {
-    std::lock_guard<std::mutex> guard(embedded_run_mutex);
+    // UI dispatch must never wait behind a stop request that may be
+    // blocked by pager/GPU work. Keep lifecycle exclusion; reject the
+    // chord for this poll rather than racing stop against the overlay.
+    std::unique_lock<std::mutex> guard(embedded_run_mutex,std::try_to_lock);
+    if(!guard.owns_lock()) return 0;
     return embedded_run_state==EmbeddedRunState::Running ? spartanportgpu_toggle_host_exit_menu() : 0;
 }
 extern "C" int gow3_uwp_host_exit_menu_state(void) {
