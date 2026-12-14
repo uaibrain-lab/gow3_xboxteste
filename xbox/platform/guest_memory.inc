@@ -202,21 +202,30 @@ static int uwp_detach(UwpPage *page,int preserve) {
     if(!page->mapped) return 0;
     UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
     if(page->kind==1) {
-        MEMORY_BASIC_INFORMATION info; DWORD old;
-        if(preserve && page->physical<POOL_SIZE && VirtualQuery((void *)page->address,&info,sizeof(info)) && info.State==MEM_COMMIT) {
-            unsigned char *saved=malloc(PAGE);
-            if(!saved) uwp_fail("direct-page snapshot",page->address);
-            if(!VirtualProtectFromApp((void *)page->address,PAGE,PAGE_READONLY,&old)) uwp_fail("snapshot protection",page->address);
-            memcpy(saved,(void *)page->address,PAGE);
+        unsigned char *saved=NULL;
+        DWORD old[4]; unsigned changed=0;
+        /* preserve==2 retains flexible backing until the whole VMA
+         * transaction commits; ordinary direct unmap retains direct bytes. */
+        if(preserve && (preserve==2 || page->physical<POOL_SIZE) && page->committed) {
+            saved=malloc(PAGE);
+            if(!saved) return -1;
+            if(!uwp_swap_try_freeze(page,15,old,&changed)) { free(saved); return -1; }
+            memcpy(saved,(void*)page->address,PAGE);
+        }
+        if(page->placed && !VirtualFree((void*)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) {
+            uwp_swap_restore_protection(page,changed,old);
+            free(saved);
+            return -1;
+        }
+        if(saved) {
             free(physical->saved); physical->saved=saved; ++uwp_snapshots;
         }
-        if(page->placed && !VirtualFree((void *)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) uwp_fail("private page release",page->address);
         page->placed=0;
     } else if(page->kind==3||page->kind==4) {
         physical->hash_valid=0;
-        if(!uwp_swap_unmap_view(page)) uwp_fail("required swap detach",page->address);
+        if(!uwp_swap_unmap_view(page)) return -1;
     } else if(page->kind==2) {
-        if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)page->address,MEM_PRESERVE_PLACEHOLDER)) uwp_fail("alias page unmap",page->address);
+        if(!UnmapViewOfFile2(GetCurrentProcess(),(void *)page->address,MEM_PRESERVE_PLACEHOLDER)) return -1;
     }
     if(physical->owner==page->address) {
         physical->owner=0;
@@ -302,79 +311,84 @@ failed:
     CloseHandle(section);
     return -1;
 }
+/* Attach a logical mapping to a free, tracked destination. Section views
+ * are eager; private and swap backing remain lazy. On failure, any view
+ * already installed is recorded in the page table for the caller to undo. */
+static int uwp_attach(UwpPage *page,uint64_t offset,int pageable,const int prot[4]) {
+    UwpPhysical *physical=&uwp_physical[offset/PAGE];
+    if(page->mapped) return -1;
+    if(physical->references && uwp_promote(physical,offset)) return -1;
+    if((physical->section || !physical->disk) && !uwp_swap_coalesce(page)) return -1;
+    if((physical->section || physical->disk) && !uwp_isolate(page)) return -1;
+    if(physical->section) {
+        if(!MapViewOfFile3FromApp(physical->section,GetCurrentProcess(),(void*)page->address,
+                                 0,PAGE,MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,NULL,0)) return -1;
+        page->kind=2;
+    } else page->kind=physical->disk ? 4 : 1;
+    page->mapped=1; page->physical=offset; page->pageable=pageable;
+    page->committed=0; page->view_mask=0;
+    memcpy(page->protection,prot,sizeof(page->protection));
+    if(!physical->owner) physical->owner=page->address;
+    ++physical->references;
+    if(page->kind==2 && !uwp_try_apply_protection(page)) return -1;
+    return 0;
+}
 static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64_t offset) {
-    if(!reserved && pool()) return -1;
+    if(!reserved && (offset>=POOL_SIZE+FLEX_SPAN || size>POOL_SIZE+FLEX_SPAN-offset || pool())) return -1;
     if(uwp_reserve(address,size)) return -1;
-    /* Promotion is fallible. Do it before detaching any destination
-     * mapping or changing VMA ownership. A sole mapping replaced at
-     * exactly its own address will be detached before it is reused. */
     if(!reserved) for(uint64_t n=0;n<size;n+=PAGE) {
         UwpPhysical *p=&uwp_physical[(offset+n)/PAGE];
         if(p->references && !p->section &&
            (p->references>1 || p->owner!=address+n) &&
            uwp_promote(p,offset+n)) return -1;
     }
-    /* A fresh destination range can be rolled back without replacing
-     * old guest ownership. Existing MAP_FIXED replacements still require
-     * the stricter fail-closed path if a destructive operation fails. */
-    int fresh=1;
-    for(uint64_t n=0;n<size;n+=PAGE)
-        if(uwp_page(address+n)->mapped) { fresh=0; break; }
+    /* Only occupied replacements need a journal. Capture logical page
+     * identity after promotion, before any destination is removed.
+     * Backing remains owned by the physical table until VMA commit. */
+    UwpPage *journal=NULL;
+    const size_t count=(size_t)(size/PAGE);
+    for(size_t i=0;i<count;++i) if(uwp_page(address+i*PAGE)->mapped) {
+        if(count>SIZE_MAX/sizeof(*journal)) return -1;
+        journal=malloc(count*sizeof(*journal));
+        if(!journal) return -1;
+        for(size_t j=0;j<count;++j) journal[j]=*uwp_page(address+j*PAGE);
+        break;
+    }
     int pageable=0;
     if(size>=(UINT64_C(256)<<20) && offset<POOL_SIZE && !(prot&PROT_EXEC))
         for(unsigned i=0;i<LIMIT;++i)
             if(blocks[i].used && blocks[i].type==3 && blocks[i].start<=offset && offset-blocks[i].start<blocks[i].size) { pageable=1; break; }
-    uint64_t n=0;
-    for(;n<size;n+=PAGE) {
-        UwpPage *page=uwp_page(address+n);
-        if(page->mapped) uwp_detach(page,1);
-        if(reserved) continue;
-        UwpPhysical *physical=&uwp_physical[(offset+n)/PAGE];
-        if(physical->references && uwp_promote(physical,offset+n)) uwp_fail("alias section resource limit",page->address);
-        if((physical->section || !physical->disk) && !uwp_swap_coalesce(page)) {
-            if(fresh) goto rollback_fresh;
-            uwp_fail("destination placeholder coalesce",page->address);
-        }
-        if((physical->section || physical->disk) && !uwp_isolate(page)) {
-            if(fresh) goto rollback_fresh;
-            uwp_fail("destination placeholder isolation",page->address);
-        }
-        if(physical->section) {
-            if(!MapViewOfFile3FromApp(physical->section,GetCurrentProcess(),(void *)page->address,0,PAGE,MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,NULL,0)) {
-                if(fresh) goto rollback_fresh;
-                uwp_fail("physical alias map",page->address);
-            }
-            page->kind=2;
-        } else if(physical->disk) {
-            page->kind=4;
-        } else {
-            page->kind=1;
-        }
-        page->mapped=1; page->physical=offset+n; page->pageable=pageable; page->committed=0;
-        for(unsigned i=0;i<4;++i) page->protection[i]=prot;
-        if(!physical->owner) physical->owner=page->address;
-        ++physical->references;
-        if(page->kind==2 && !uwp_try_apply_protection(page)) {
-            if(!fresh) uwp_fail("destination alias protection",page->address);
-            n+=PAGE; /* include this installed, tracked view in rollback */
-            goto rollback_fresh;
-        }
+    const int permissions[4]={prot,prot,prot,prot};
+    size_t processed=0;
+    for(size_t i=0;i<count;++i) {
+        UwpPage *page=uwp_page(address+i*PAGE);
+        if(page->mapped && uwp_detach(page,2)) goto rollback;
+        /* This destination has been detached (or was empty). Include it
+         * even when attachment fails after publishing a partial view. */
+        processed=i+1;
+        if(!reserved && uwp_attach(page,offset+i*PAGE,pageable,permissions)) goto rollback;
     }
+    free(journal);
     return 0;
-rollback_fresh:
-    /* No prior VMA was overwritten. VM write lock excludes pager
-     * publication; reclaim only this operation's successfully installed
-     * mappings. Preserve shared backing and all pre-existing aliases. */
-    while(n) {
-        n-=PAGE;
-        UwpPage *page=uwp_page(address+n);
-        if(page->mapped) uwp_detach(page,1);
+rollback:
+    /* Remove the entire newly installed prefix before restoring old
+     * aliases. Never discard backing during rollback, including flex. */
+    for(size_t i=processed;i>0;--i) {
+        UwpPage *page=uwp_page(address+(i-1)*PAGE);
+        if(page->mapped && uwp_detach(page,2)) uwp_fail("replacement rollback detach",page->address);
     }
+    if(journal) for(size_t i=0;i<processed;++i) if(journal[i].mapped) {
+        UwpPage *page=uwp_page(address+i*PAGE);
+        if(uwp_attach(page,journal[i].physical,journal[i].pageable,journal[i].protection))
+            uwp_fail("replacement rollback restore",page->address);
+    }
+    free(journal);
     return -1;
 }
 static int host_unmap(uintptr_t address,uint64_t size) {
-    for(uintptr_t at=address;at<address+size;at+=PAGE) { UwpPage *page=uwp_page(at); if(page) uwp_detach(page,1); }
-    return 0;
+    /* Same transaction with no replacement mapping. Caller has not
+     * erased the VMA yet, so failure must leave prior ownership intact. */
+    return host_map(address,size,0,1,0);
 }
 extern uint64_t runtime_disabled_optimizations;
 // The 4 KiB pages of one 16 KiB page are one host region (committed or mapped as a whole), so they
