@@ -1,0 +1,82 @@
+/* Exercise the actual embedded semaphore implementation without a game,
+ * renderer or UWP package. Run this on the Windows engineering runner. */
+#include "runtime.h"
+#include <windows.h>
+#include <stdio.h>
+#include <stdint.h>
+
+static volatile LONG stopping;
+int runtime_guest_stop_requested(void) {
+    return InterlockedCompareExchange(&stopping,0,0)!=0;
+}
+void runtime_wait_begin(const char *kind,const char *object,const void *address,
+                        const void *holder,uintptr_t caller) {
+    (void)kind; (void)object; (void)address; (void)holder; (void)caller;
+}
+void runtime_wait_end(void) {}
+
+typedef int32_t (ABI *Create)(uint32_t *,const char *,uint32_t,int32_t,int32_t,const void *);
+typedef int32_t (ABI *Wait)(uint32_t,int32_t,uint32_t *);
+typedef int32_t (ABI *Count)(uint32_t,int32_t);
+typedef int32_t (ABI *Delete)(uint32_t);
+static Create create;
+static Wait wait_sema;
+static Count signal_sema,poll_sema;
+static Delete delete_sema;
+typedef struct {uint32_t id; int32_t result; uint32_t timeout; int timed;} Job;
+static DWORD WINAPI waiter(void *arg) {
+    Job *j=arg;
+    j->result=wait_sema(j->id,1,j->timed?&j->timeout:NULL);
+    return 0;
+}
+#define CHECK(expr) do { if(!(expr)) { fprintf(stderr,"sema regression: line %d\n",__LINE__); return 1; } } while(0)
+static int enrolled(uint32_t id) {
+    for(unsigned i=0;i<2000;++i) {
+        if(runtime_sema_waiters(id)==1) return 1;
+        Sleep(1);
+    }
+    return 0;
+}
+static int joined(HANDLE t) {
+    if(WaitForSingleObject(t,3000)!=WAIT_OBJECT_0) return 0;
+    return CloseHandle(t)!=0;
+}
+int main(void) {
+    create=(Create)runtime_sema_resolve("188x57JYp0g#libkernel");
+    wait_sema=(Wait)runtime_sema_resolve("Zxa0VhQVTsk#libkernel");
+    signal_sema=(Count)runtime_sema_resolve("4czppHBiriw#libkernel");
+    poll_sema=(Count)runtime_sema_resolve("12wOHk8ywb0#libkernel");
+    delete_sema=(Delete)runtime_sema_resolve("R1Jvn8bSCW8#libkernel");
+    CHECK(create && wait_sema && signal_sema && poll_sema && delete_sema);
+    for(int cycle=0;cycle<8;++cycle) {
+        uint32_t id=0;
+        CHECK(create(&id,"embedded",1,0,2,NULL)==0);
+        Job j={id,99,5000000,1};
+        HANDLE t=CreateThread(NULL,0,waiter,&j,0,NULL);
+        CHECK(t && enrolled(id));
+        CHECK(signal_sema(id,1)==0 && joined(t) && j.result==0);
+        CHECK(j.timeout<=5000000 && runtime_sema_waiters(id)==0);
+        CHECK((uint32_t)poll_sema(id,1)==0x80020010u);
+        uint32_t timeout=1000;
+        CHECK((uint32_t)wait_sema(id,1,&timeout)==0x8002003cu && timeout==0);
+        j=(Job){id,99,0,0};
+        t=CreateThread(NULL,0,waiter,&j,0,NULL);
+        CHECK(t && enrolled(id));
+        CHECK(delete_sema(id)==0 && joined(t));
+        CHECK((uint32_t)j.result==0x8002000du);
+        CHECK(create(&id,"stop",1,0,2,NULL)==0);
+        j=(Job){id,99,0,0};
+        t=CreateThread(NULL,0,waiter,&j,0,NULL);
+        CHECK(t && enrolled(id));
+        /* No wake notification: even a bare terminal flag must release the
+         * native wait in a bounded time. Then exercise ordered rearm. */
+        InterlockedExchange(&stopping,1);
+        CHECK(joined(t) && (uint32_t)j.result==0x80020055u);
+        CHECK(runtime_sema_request_stop());
+        CHECK(runtime_sema_release_quiescent());
+        CHECK(runtime_sema_reset_quiescent());
+        InterlockedExchange(&stopping,0);
+    }
+    puts("PASS: embedded semaphore wake, timeout, delete, flag-only stop and rearm");
+    return 0;
+}
