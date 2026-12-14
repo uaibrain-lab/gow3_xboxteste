@@ -20,7 +20,11 @@ static int uwp_swap_disabled,uwp_swap_started;
  * pages are still readable; only background/new eviction is disabled. */
 static int uwp_swap_eviction_failed;
 static pthread_mutex_t uwp_pager_lock=PTHREAD_MUTEX_INITIALIZER;
+#ifdef GOW3_EMBEDDED_HOST
+static HANDLE uwp_pager_native;
+#else
 static pthread_t uwp_pager_thread;
+#endif
 static int uwp_pager_stop,uwp_pager_closed;
 static uint64_t uwp_swap_page_out_locked(uint64_t bytes,UwpPage *exclude,int include_views);
 
@@ -357,7 +361,7 @@ static void *uwp_pager(void *unused) {
             if(draining) out=uwp_swap_reclaim(UINT64_C(2)<<20,0);
         }
         uint64_t now=GetTickCount64();
-        if(now-reported>=5000) {
+        if(!__atomic_load_n(&uwp_pager_stop,__ATOMIC_ACQUIRE) && now-reported>=5000) {
             uwp_swap_report();
             reported=now;
         }
@@ -366,6 +370,12 @@ static void *uwp_pager(void *unused) {
     gow3_uwp_pager_thread_uninit();
     return NULL;
 }
+#ifdef GOW3_EMBEDDED_HOST
+static DWORD WINAPI uwp_pager_entry(void *unused) {
+    uwp_pager(unused);
+    return 0;
+}
+#endif
 void runtime_memory_start_paging(void) {
     pthread_mutex_lock(&uwp_pager_lock);
     if(uwp_swap_started||uwp_pager_closed) { pthread_mutex_unlock(&uwp_pager_lock); return; }
@@ -374,7 +384,12 @@ void runtime_memory_start_paging(void) {
     if(pool()) { pthread_mutex_unlock(&uwp_pager_lock); return; }
     if(!uwp_swap_open()) { puts("UWP swap: pager could not start"); pthread_mutex_unlock(&uwp_pager_lock); return; }
     __atomic_store_n(&uwp_pager_stop,0,__ATOMIC_RELEASE);
+#ifdef GOW3_EMBEDDED_HOST
+    uwp_pager_native=CreateThread(NULL,0,uwp_pager_entry,NULL,0,NULL);
+    if(!uwp_pager_native) {
+#else
     if(pthread_create(&uwp_pager_thread,NULL,uwp_pager,NULL)) {
+#endif
         puts("UWP swap: pager thread could not start");
         pthread_mutex_unlock(&uwp_pager_lock); return;
     }
@@ -391,8 +406,17 @@ int runtime_memory_stop_paging(void) {
     __atomic_store_n(&uwp_pager_stop,1,__ATOMIC_RELEASE);
     int error=0;
     if(uwp_swap_started) {
+#ifdef GOW3_EMBEDDED_HOST
+        // Do not block the release coordinator inside an unbounded join.
+        // The native handle stays owned until OS exit, including TLS cleanup.
+        DWORD status=WaitForSingleObject(uwp_pager_native,0);
+        if(status==WAIT_TIMEOUT) error=EBUSY;
+        else if(status!=WAIT_OBJECT_0 || !CloseHandle(uwp_pager_native)) error=EIO;
+        else { uwp_pager_native=NULL; uwp_swap_started=0; }
+#else
         error=pthread_join(uwp_pager_thread,NULL);
         if(!error) uwp_swap_started=0;
+#endif
     }
     pthread_mutex_unlock(&uwp_pager_lock);
     return error;
