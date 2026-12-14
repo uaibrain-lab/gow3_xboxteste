@@ -1,7 +1,7 @@
 name: NX stop mechanism (isolated)
 on:
   push:
-    branches: ['g0/nx-stop-validation-20261213']
+    branches: ['g0/nx-stop-validation-20261213', 'g0/nx-stop-consolidated-20261214']
 permissions:
   contents: read
 jobs:
