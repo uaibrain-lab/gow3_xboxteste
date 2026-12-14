@@ -246,6 +246,9 @@ void Liverpool::Process(std::stop_token stoken) {
             std::unique_lock lk{submit_mutex};
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
+#ifdef GOW3_EMBEDDED_HOST
+            host_processor_busy=!stoken.stop_requested();
+#endif
             SpartanStats::gpu_idle_ns.fetch_add(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - idle_start).count(),
@@ -315,6 +318,12 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+#ifdef GOW3_EMBEDDED_HOST
+        {
+            std::scoped_lock lk{submit_mutex};
+            host_processor_busy=false;
+        }
+#endif
     }
 }
 
