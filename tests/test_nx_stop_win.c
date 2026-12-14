@@ -121,15 +121,23 @@ int main(void) {
         fputs("NX stop test failed\n",stderr);
         return 1;
     }
-    /* An executable mapping outside the loader registry must not be
-     * silently treated as covered by the NX mechanism. */
+    /* Untracked executable mappings disable NX, not cooperative stop.
+     * An active save lease must still defer even the cooperative fallback. */
     InterlockedExchange(&stopped,0);
-    if(!runtime_stop_note_dynamic_exec() || runtime_stop_request_terminal() ||
-       runtime_guest_stop_requested() || !runtime_stop_reset_quiescent()) {
-        fputs("NX stop: unknown executable mapping admission failed\n",stderr);
+    if(!runtime_stop_note_dynamic_exec() || !runtime_stop_begin_mutation() ||
+       runtime_stop_request_terminal() || runtime_guest_stop_requested()) {
+        fputs("NX stop: unknown-code save admission failed\n",stderr);
+        return 1;
+    }
+    runtime_stop_end_mutation();
+    runtime_stop_publish_code();
+    if(!runtime_stop_request_terminal() || !runtime_guest_stop_requested() ||
+       runtime_stop_exec_revoked() || runtime_stop_begin_mutation() ||
+       runtime_stop_note_dynamic_exec() || !runtime_stop_reset_quiescent()) {
+        fputs("NX stop: cooperative fallback for unknown code failed\n",stderr);
         return 1;
     }
     DeleteCriticalSection(&host_lock);
-    puts("NX stop: spin exit, host lock, mutation gate, second session, partial-arm retry, unknown-code gate passed");
+    puts("NX stop: spin exit, host lock, mutation gate, second session, partial-arm retry, unknown-code cooperative fallback passed");
     return 0;
 }
