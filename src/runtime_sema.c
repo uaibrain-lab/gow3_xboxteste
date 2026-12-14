@@ -12,7 +12,11 @@
 typedef struct Waiter {
     int32_t need, result;
     int done;
+#ifdef GOW3_EMBEDDED_HOST
+    HANDLE event;
+#else
     pthread_cond_t event;
+#endif
     struct Waiter *next;
 } Waiter;
 typedef struct Sema {
@@ -31,13 +35,28 @@ static size_t created, deleted, acquired, signaled, timed_out;
 #ifdef GOW3_UWP
 static size_t active_waiters; /* includes waits on semaphores already deleted */
 static int sema_stop_requested;
+#ifdef GOW3_EMBEDDED_HOST
+static int sema_cleanup_failed;
+#endif
 #endif
 static Sema *find(uint32_t id) {
     for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
     return NULL;
 }
+#ifndef GOW3_EMBEDDED_HOST
 static void host_check(int e) {
     if (e) { fprintf(stderr,"STOP: semaphore host error %d\n",e); exit(21); }
+}
+#endif
+/* The list and done/result, not the notification, own waiter completion.
+ * Embedded waits periodically recheck this state even if SetEvent fails. */
+static void notify_waiter(Waiter *w) {
+#ifdef GOW3_EMBEDDED_HOST
+    if(!SetEvent(w->event))
+        fprintf(stderr,"Runtime: semaphore notification failed (%lu)\n",(unsigned long)GetLastError());
+#else
+    host_check(pthread_cond_signal(&w->event));
+#endif
 }
 /* Waits use this clock for their deadlines. winpthreads condition variables accept only
  * CLOCK_REALTIME (pthread_condattr_setclock(CLOCK_MONOTONIC) fails with EINVAL). */
@@ -46,11 +65,22 @@ static void host_check(int e) {
 #else
 #define WAIT_CLOCK CLOCK_MONOTONIC
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+/* Win32 event waits do not need a realtime pthread condition deadline.
+ * Use monotonic time, and return an error rather than exit the launcher. */
+static int now_ns_checked(uint64_t *out) {
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    *out=(uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
+    return 1;
+}
+#else
 static uint64_t now_ns(void) {
     struct timespec t;
     if (clock_gettime(WAIT_CLOCK,&t)) { perror("clock_gettime"); exit(1); }
     return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
 }
+#endif
 static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
                               int32_t initial,int32_t maximum,const void *options) {
     if (!out || !name || attr>2 || initial<0 || maximum<=0 || initial>maximum) return ERR(22);
@@ -98,36 +128,94 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
            PS4 priority scheduler, host threads run at equal priority. */
         if (getenv("SPARTAN_TRACE_SEMA")) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
         Waiter w={.need=need};
+#ifdef GOW3_EMBEDDED_HOST
+        uint64_t deadline=0;
+        if(timeout && !now_ns_checked(&deadline)) {
+            pthread_mutex_unlock(&lock);
+            return ERR(5);
+        }
+        if(timeout) deadline+=(uint64_t)*timeout*1000;
+        w.event=CreateEventW(NULL,FALSE,FALSE,NULL);
+        if(!w.event) {
+            pthread_mutex_unlock(&lock);
+            return ERR(12);
+        }
+#else
         pthread_condattr_t attr;
         host_check(pthread_condattr_init(&attr));
         host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
         host_check(pthread_cond_init(&w.event,&attr));
         host_check(pthread_condattr_destroy(&attr));
+#endif
         Waiter **tail=&s->first;
         while (*tail) tail=&(*tail)->next;
         *tail=&w; ++s->active;
 #ifdef GOW3_UWP
         ++active_waiters;
 #endif
+#ifndef GOW3_EMBEDDED_HOST
         uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
         struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
+#endif
         runtime_wait_begin(timeout ? "semaphore (timed)" : "semaphore",s->name,(const void *)(uintptr_t)s->id,NULL,caller);
         while (!w.done) {
+#ifdef GOW3_EMBEDDED_HOST
+            int32_t failure=0;
+            DWORD slice=20;
+            if(sema_stop_requested || runtime_guest_stop_requested()) failure=ERR(85);
+            else if(timeout) {
+                uint64_t now;
+                if(!now_ns_checked(&now)) failure=ERR(5);
+                else if(now>=deadline) failure=ERR(60);
+                else {
+                    uint64_t ms=(deadline-now+999999)/1000000;
+                    if(ms<slice) slice=(DWORD)ms;
+                }
+            }
+            if(!failure) {
+                pthread_mutex_unlock(&lock);
+                DWORD status=WaitForSingleObject(w.event,slice);
+                pthread_mutex_lock(&lock);
+                if(w.done) break;
+                if(status==WAIT_OBJECT_0 || status==WAIT_TIMEOUT) continue;
+                failure=ERR(5);
+            }
+            // Remove our own still-pending record under the registry lock.
+            // No other thread can signal or access it after unlinking.
+            Waiter **p=&s->first;
+            while(*p && *p!=&w) p=&(*p)->next;
+            if(*p==&w) *p=w.next;
+            w.result=failure; w.done=1;
+            if(failure==ERR(60)) ++timed_out;
+#else
             int e=timeout ? pthread_cond_timedwait(&w.event,&lock,&end) : pthread_cond_wait(&w.event,&lock);
             if (e==ETIMEDOUT && !w.done) {
                 Waiter **p=&s->first;
                 while (*p!=&w) p=&(*p)->next;
                 *p=w.next; w.result=ERR(60); w.done=1; ++timed_out;
             } else if (e!=ETIMEDOUT) host_check(e);
+#endif
         }
         runtime_wait_end();
         result=w.result;
         if (!result) ++acquired;
         if (timeout) {
+#ifdef GOW3_EMBEDDED_HOST
+            uint64_t now;
+            *timeout=result || !now_ns_checked(&now) || now>=deadline ? 0 : (uint32_t)((deadline-now)/1000);
+#else
             uint64_t now=now_ns();
             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
+#endif
         }
+#ifdef GOW3_EMBEDDED_HOST
+        if(!CloseHandle(w.event)) {
+            sema_cleanup_failed=1;
+            fprintf(stderr,"Runtime: semaphore event close failed (%lu)\n",(unsigned long)GetLastError());
+        }
+#else
         host_check(pthread_cond_destroy(&w.event));
+#endif
         if (!--s->active && s->deleted) free(s);
 #ifdef GOW3_UWP
         --active_waiters;
@@ -151,7 +239,7 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
             Waiter *w=*p;
             if (w->need>s->count) { p=&w->next; continue; }
             s->count-=w->need; *p=w->next; w->done=1;
-            host_check(pthread_cond_signal(&w->event));
+            notify_waiter(w);
         }
     }
     pthread_mutex_unlock(&lock);
@@ -162,7 +250,7 @@ static int32_t wake_all(Sema *s,int32_t result) {
     while (s->first) {
         Waiter *w=s->first; s->first=w->next;
         w->result=result; w->done=1; ++count;
-        host_check(pthread_cond_signal(&w->event));
+        notify_waiter(w);
     }
     return count;
 }
@@ -206,11 +294,17 @@ int runtime_sema_request_stop(void) {
             Waiter *w=*link;
             /* With lock held, a successfully signaled waiter cannot observe
              * its result until after done and the list are updated. */
+#ifdef GOW3_EMBEDDED_HOST
+            // Even a failed notification cannot strand the waiter: its
+            // bounded native wait rechecks done and the stop flag.
+            notify_waiter(w);
+#else
             if (pthread_cond_signal(&w->event)) {
                 ok=0;
                 link=&w->next;
                 continue;
             }
+#endif
             *link=w->next;
             w->result=ERR(85);
             w->done=1;
@@ -224,6 +318,9 @@ int runtime_sema_request_stop(void) {
  * active_waiters also tracks deleted objects until their final waiter returns. */
 int runtime_sema_release_quiescent(void) {
     pthread_mutex_lock(&lock);
+#ifdef GOW3_EMBEDDED_HOST
+    if(sema_cleanup_failed) { pthread_mutex_unlock(&lock); return 0; }
+#endif
     if (!sema_stop_requested || active_waiters) {
         pthread_mutex_unlock(&lock);
         return 0;
@@ -246,6 +343,9 @@ int runtime_sema_release_quiescent(void) {
 int runtime_sema_reset_quiescent(void) {
     pthread_mutex_lock(&lock);
     int ok=sema_stop_requested && !registry && !active_waiters;
+#ifdef GOW3_EMBEDDED_HOST
+    ok=ok && !sema_cleanup_failed;
+#endif
     if (ok) {
         sema_stop_requested=0;
         created=deleted=acquired=signaled=timed_out=0;
