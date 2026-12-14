@@ -148,7 +148,12 @@ typedef void (*GpuRange)(uintptr_t address, uint64_t size);
 static GpuRange hook_map, hook_unmap, hook_invalidate;
 enum { HOOK_MAP, HOOK_UNMAP, HOOK_INVALIDATE };
 typedef struct { int kind; uintptr_t address; uint64_t size; } PendingHook;
-static PendingHook pending[64]; static size_t pending_count;
+static PendingHook *pending;
+static size_t pending_count,pending_capacity,hook_active;
+/* Serialize guest VMA mutation and its GPU notifications, but never hold
+ * the region-table lock while waiting for renderer work. GPU readback
+ * and runtime_memory_gpu_protect intentionally do not acquire this gate. */
+static pthread_mutex_t vma_transaction=PTHREAD_MUTEX_INITIALIZER;
 static size_t allocations, maps, flexible_maps, protects, queries;
 static uint64_t live_bytes, flexible_bytes;
 
@@ -327,10 +332,25 @@ static void host_discard(uint64_t phys, uint64_t size) {
     fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)phys,(off_t)size);
 }
 #endif
+static int reserve_hooks(size_t extra) {
+    if(extra>SIZE_MAX-pending_count) return 0;
+    size_t need=pending_count+extra;
+    if(need<=pending_capacity) return 1;
+    if(need>SIZE_MAX/sizeof(*pending)) return 0;
+    size_t capacity=pending_capacity ? pending_capacity : 64;
+    while(capacity<need) {
+        if(capacity>SIZE_MAX/sizeof(*pending)/2) { capacity=need; break; }
+        capacity*=2;
+    }
+    PendingHook *next=realloc(pending,capacity*sizeof(*next));
+    if(!next) return 0;
+    pending=next; pending_capacity=capacity;
+    return 1;
+}
 static void queue_hook(int kind, uintptr_t address, uint64_t size) {
     GpuRange hook = kind==HOOK_MAP ? hook_map : kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
     if (!hook) return;
-    if (pending_count==sizeof(pending)/sizeof(*pending)) { fputs("STOP: GPU hook queue overflow\n",stderr); exit(21); }
+    if (pending_count==pending_capacity) { fputs("STOP: GPU hook reservation invariant\n",stderr); exit(21); }
     pending[pending_count++]=(PendingHook){kind,address,size};
 }
 /* Runs queued GPU notifications; callers invoke it after dropping the lock. */
@@ -341,8 +361,12 @@ static void flush_hooks(void) {
         PendingHook h=pending[0];
         memmove(pending,pending+1,--pending_count*sizeof(*pending));
         GpuRange hook = h.kind==HOOK_MAP ? hook_map : h.kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
+        if(hook) ++hook_active;
         write_unlock();
-        if (hook) hook(h.address,h.size);
+        if(hook) {
+            hook(h.address,h.size);
+            write_lock(); --hook_active; write_unlock();
+        }
     }
 }
 static int flex_test(uint64_t page) { return (int)((flex_bitmap[page/64]>>(page%64))&1); }
@@ -470,7 +494,7 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
     }
     if(address<USER_MIN || address>=USER_MAX || size>USER_MAX-address) return INVALID;
     /* At most two edge splits plus one replacement entry. */
-    if(vma_reserve(3)) return NO_MEMORY;
+    if(vma_reserve(3) || (kind!=KIND_RESERVED && hook_map && !reserve_hooks(1))) return NO_MEMORY;
     if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys)) return NO_MEMORY;
     void *mapped=(void *)address;
     drop_range(address,address+size);
@@ -536,12 +560,18 @@ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags,
     if (!result) ++maps;
     return result;
 }
-static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
+static int32_t direct_map_transaction(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
     write_lock();
     int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
     write_unlock();
     flush_hooks();
     if (!result) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x\n", *out, size, prot);
+    return result;
+}
+static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
+    pthread_mutex_lock(&vma_transaction);
+    int32_t result=direct_map_transaction(out,size,prot,flags,physical,alignment);
+    pthread_mutex_unlock(&vma_transaction);
     return result;
 }
 static ABI int32_t direct_map_named(void **out, uint64_t size, int prot, int flags, int64_t physical,
@@ -559,7 +589,7 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size,int notify) {
         size_t needed=0;
         for(size_t i=vma_index(start);i<vma_count && vmas[i].start<end;++i)
             if(vmas[i].kind!=KIND_RESERVED) ++needed;
-        if(needed>sizeof(pending)/sizeof(*pending)-pending_count) return NO_MEMORY;
+        if(!reserve_hooks(needed)) return NO_MEMORY;
     }
 #ifdef GOW3_UWP
     /* One journal for the full interval, not independent transactions
@@ -580,24 +610,58 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size,int notify) {
     return 0;
 }
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
-    /* Reject malformed input before informing the GPU. Keep its early
-     * unmap notification for valid ranges, as in shadPS4. */
     const uintptr_t start=(uintptr_t)address;
     if(start%PAGE || !size || start<USER_MIN || start>=USER_MAX ||
        size>USER_MAX-start || align_up(size,PAGE)>USER_MAX-start) return INVALID;
-#ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked()) return INVALID;
-#endif
-    if(hook_unmap) hook_unmap(start,align_up(size,PAGE));
+    const uintptr_t end=start+align_up(size,PAGE);
+    pthread_mutex_lock(&vma_transaction);
     write_lock();
 #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked()) { write_unlock(); return INVALID; }
+    if(runtime_stop_exec_revoked()) { write_unlock(); pthread_mutex_unlock(&vma_transaction); return INVALID; }
 #endif
-    int32_t result=unmap_locked(start,size,0); /* already notified above */
+    /* Early unmap drains the renderer while its old mappings are still
+     * accessible. Record exactly the mapped intersections, not holes.
+     * No guest VMA writer can change them until commit/rollback. */
+    PendingHook local[16], *ranges=local;
+    size_t count=0;
+    GpuRange unmap=hook_unmap, restore=hook_map;
+    if(unmap) {
+        if(!restore) { write_unlock(); pthread_mutex_unlock(&vma_transaction); return INVALID; }
+        for(size_t i=vma_index(start);i<vma_count && vmas[i].start<end;++i)
+            if(vmas[i].kind!=KIND_RESERVED) ++count;
+        if(count>16) {
+            if(count>SIZE_MAX/sizeof(*ranges) || !(ranges=malloc(count*sizeof(*ranges)))) {
+                write_unlock(); pthread_mutex_unlock(&vma_transaction); return NO_MEMORY;
+            }
+        }
+        size_t j=0;
+        for(size_t i=vma_index(start);i<vma_count && vmas[i].start<end;++i)
+            if(vmas[i].kind!=KIND_RESERVED) {
+                uintptr_t a=vmas[i].start>start?vmas[i].start:start;
+                uintptr_t b=vmas[i].end<end?vmas[i].end:end;
+                ranges[j++]=(PendingHook){HOOK_UNMAP,a,b-a};
+            }
+        if(count) ++hook_active;
+    }
     write_unlock();
+    for(size_t i=0;i<count;++i) unmap(ranges[i].address,ranges[i].size);
+    write_lock();
+    int32_t result;
+#ifdef GOW3_EMBEDDED_HOST
+    if(runtime_stop_exec_revoked()) result=INVALID;
+    else
+#endif
+    result=unmap_locked(start,size,0);
+    write_unlock();
+    /* Failed VM transaction kept its original VMA ownership. Re-register
+     * the actual mapped ranges that the early GPU unmap removed. */
+    if(result) for(size_t i=0;i<count;++i) restore(ranges[i].address,ranges[i].size);
+    if(count) { write_lock(); --hook_active; write_unlock(); }
+    if(ranges!=local) free(ranges);
+    pthread_mutex_unlock(&vma_transaction);
     return result;
 }
-static ABI int32_t direct_release(uint64_t start, uint64_t size) {
+static int32_t direct_release_transaction(uint64_t start, uint64_t size) {
     if (start % PAGE || size % PAGE) return INVALID;
     if (!size) return 0;
     write_lock();
@@ -643,6 +707,12 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     flush_hooks();
     return 0;
 }
+static ABI int32_t direct_release(uint64_t start, uint64_t size) {
+    pthread_mutex_lock(&vma_transaction);
+    int32_t result=direct_release_transaction(start,size);
+    pthread_mutex_unlock(&vma_transaction);
+    return result;
+}
 static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int flags) {
     if (!inout || !size || size%PAGE || (prot & ~0x37)) return INVALID;
     if (flexible_bytes>FLEXIBLE_SIZE || size>FLEXIBLE_SIZE-flexible_bytes || pool()) return NO_MEMORY;
@@ -652,7 +722,7 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     if (result) flex_free(phys,size); else ++flexible_maps;
     return result;
 }
-static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
+static int32_t map_flexible_transaction(void **inout, uint64_t size, int prot, int flags) {
     write_lock();
     int32_t result=map_flexible_locked(inout,size,prot,flags);
     write_unlock();
@@ -660,6 +730,12 @@ static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags
     if (!result) printf("Runtime: mapped flexible memory %p, size=%" PRIu64 ", prot=0x%x\n", *inout, size, prot);
     else fprintf(stderr,"Runtime: flexible map of %" PRIu64 " bytes failed (0x%x), in use=%" PRIu64 "\n",
                  size, (unsigned)result, flexible_bytes);
+    return result;
+}
+static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
+    pthread_mutex_lock(&vma_transaction);
+    int32_t result=map_flexible_transaction(inout,size,prot,flags);
+    pthread_mutex_unlock(&vma_transaction);
     return result;
 }
 static ABI int32_t map_flexible_named(void **inout, uint64_t size, int prot, int flags, const char *name) {
@@ -677,7 +753,7 @@ static ABI void *posix_mmap(void *address, uint64_t size, int prot, int flags, i
     return out;
 }
 static ABI int32_t posix_msync(void *address, uint64_t size, int flags) { (void)address; (void)size; (void)flags; return 0; }
-static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
+static int32_t reserve_range_transaction(void **inout, uint64_t size, int flags, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
     write_lock();
@@ -689,6 +765,12 @@ static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_
     if (!result) printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n", *inout, size);
     return result;
 }
+static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
+    pthread_mutex_lock(&vma_transaction);
+    int32_t result=reserve_range_transaction(inout,size,flags,alignment);
+    pthread_mutex_unlock(&vma_transaction);
+    return result;
+}
 static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type) {
 #ifdef GOW3_EMBEDDED_HOST
     if(runtime_stop_exec_revoked() || runtime_guest_stop_requested()) return INVALID;
@@ -698,7 +780,7 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     uintptr_t end=align_up(start+size,PAGE);
     start&=~(uintptr_t)(PAGE-1);
     if (end>USER_MAX || (prot & ~0x37) || !covered(start,end,0)) return INVALID;
-    if(vma_reserve(2)) return NO_MEMORY;
+    if(vma_reserve(2) || (hook_invalidate && !reserve_hooks(1))) return NO_MEMORY;
 #ifdef GOW3_UWP
     if (uwp_guest_protect(start,end-start,host_prot(prot))) return INVALID;
 #else
@@ -711,11 +793,17 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     ++protects;
     return 0;
 }
-static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot) {
+static int32_t kernel_mprotect_transaction(const void *address, uint64_t size, int prot) {
     write_lock();
     int32_t result=protect_locked((uintptr_t)address,size,prot,-1);
     write_unlock();
     flush_hooks();
+    return result;
+}
+static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot) {
+    pthread_mutex_lock(&vma_transaction);
+    int32_t result=kernel_mprotect_transaction(address,size,prot);
+    pthread_mutex_unlock(&vma_transaction);
     return result;
 }
 static ABI int32_t query_protection(void *address, void **start, void **end, uint32_t *prot) {
@@ -762,7 +850,7 @@ static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, vo
     read_unlock();
     return ACCESS;
 }
-static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
+static int32_t batch_map2_transaction(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
     int32_t result=0; int done=0;
     write_lock();
@@ -784,6 +872,12 @@ static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, in
     write_unlock();
     flush_hooks();
     if (processed) *processed=done;
+    return result;
+}
+static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
+    pthread_mutex_lock(&vma_transaction);
+    int32_t result=batch_map2_transaction(entries,count,processed,flags);
+    pthread_mutex_unlock(&vma_transaction);
     return result;
 }
 static ABI int32_t batch_map(BatchEntry *entries, int count, int *processed) {
@@ -969,11 +1063,21 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
         }
     }
     pthread_mutex_unlock(&toggle_lifecycle_lock);
+    pthread_mutex_lock(&vma_transaction);
     write_lock();
+    if(map && !reserve_hooks(vma_count)) {
+        /* The registration API is void: cannot pretend initialization
+         * succeeded without registering existing mappings. */
+        write_unlock();
+        pthread_mutex_unlock(&vma_transaction);
+        fputs("STOP: GPU hook registration allocation failed\n",stderr);
+        exit(21);
+    }
     hook_map=map; hook_unmap=unmap; hook_invalidate=invalidate;
     for (size_t i=0;i<vma_count;++i) if (vmas[i].kind!=KIND_RESERVED) queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
     write_unlock();
     flush_hooks();
+    pthread_mutex_unlock(&vma_transaction);
 }
 #ifdef GOW3_UWP
 /* External precondition: all callers that can queue or execute GPU hooks
@@ -981,8 +1085,11 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
  * Only detach after the renderer has finished using the memory interface. */
 int runtime_memory_clear_gpu_hooks_quiescent(void) {
     write_lock();
-    int ok=!pending_count;
-    if(ok) hook_map=hook_unmap=hook_invalidate=NULL;
+    int ok=!pending_count && !hook_active;
+    if(ok) {
+        hook_map=hook_unmap=hook_invalidate=NULL;
+        free(pending); pending=NULL; pending_capacity=0;
+    }
     write_unlock();
     return ok;
 }
@@ -998,7 +1105,7 @@ int runtime_memory_release_guest_windows_quiescent(void) {
     }
     write_lock();
     uwp_commit_acquire();
-    int ok=!hook_map&&!hook_unmap&&!hook_invalidate&&!pending_count;
+    int ok=!hook_map&&!hook_unmap&&!hook_invalidate&&!pending_count&&!hook_active&&!pending;
     if(ok) ok=uwp_release_windows();
     if(ok) {
         free(vmas); vmas=NULL;
@@ -1028,7 +1135,7 @@ int runtime_memory_reset_guest_windows_quiescent(void) {
            !uwp_physical && !uwp_pages && !uwp_count && !uwp_capacity &&
            !uwp_swap_alias && !uwp_swap_section && !uwp_swap_frames &&
            uwp_swap_file==INVALID_HANDLE_VALUE &&
-           !vmas && !vma_count && !pending_count &&
+           !vmas && !vma_count && !pending_count && !pending && !hook_active &&
            !hook_map && !hook_unmap && !hook_invalidate;
     if(ok) {
         uwp_swap_disabled=0;
