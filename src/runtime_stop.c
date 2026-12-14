@@ -76,15 +76,6 @@ int runtime_stop_prepare_boundary_redirect(void *exception_info) {
 #ifdef GOW3_EXPERIMENTAL_NX_STOP
 /* Experimental until the write admission, callback coverage and UWP
  * execution-fault contract have been validated together. */
-/* Release a provisional seal only before any terminal stop was published.
- * After a native exit or partial arm the session is irrevocably terminal. */
-static void undo_provisional_seal(void) {
-    AcquireSRWLockExclusive(&mutation_lock);
-    if(!runtime_guest_stop_requested() && !mutation_accounting_failed)
-        mutation_sealed=0;
-    ReleaseSRWLockExclusive(&mutation_lock);
-}
-
 typedef struct { uintptr_t begin,end; int dynamic; } CodeRange;
 static SRWLOCK code_lock=SRWLOCK_INIT;
 static CodeRange *ranges;
@@ -192,9 +183,13 @@ int runtime_stop_request_terminal(void) {
             if(!runtime_memory_collect_exec_locked(append_dynamic)) {
                 range_count=before;
                 runtime_memory_stop_unlock();
-                undo_provisional_seal();
+                // No page has been revoked. An incomplete inventory must
+                // disable NX for this session, not reopen save admission
+                // or prevent ordinary cooperative termination.
+                dynamic_exec_seen=1;
+                int cancel=runtime_request_guest_stop();
                 ReleaseSRWLockExclusive(&code_lock);
-                return 0;
+                return cancel;
             }
         }
 #endif
@@ -219,13 +214,14 @@ int runtime_stop_request_terminal(void) {
 #endif
     }
     /* Close admission and wake waiters outside VM lock, including on
-     * partial arming. A failed inventory above leaves a live game live. */
+     * partial arming. A failed inventory falls back to cooperative stop. */
     int cancel=runtime_request_guest_stop();
     ReleaseSRWLockExclusive(&code_lock);
     return ok && cancel;
 }
 int runtime_stop_handle_execute_fault(void *exception_info) {
     EXCEPTION_POINTERS *info=exception_info;
+    if(!info || !info->ExceptionRecord || !info->ContextRecord) return 0;
     const EXCEPTION_RECORD *rec=info->ExceptionRecord;
     if(!__atomic_load_n(&trap_phase,__ATOMIC_ACQUIRE) ||
        rec->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters<2 ||
