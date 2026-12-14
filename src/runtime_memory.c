@@ -1117,7 +1117,11 @@ int runtime_memory_reset_toggle_watcher(void) {
     pthread_mutex_unlock(&toggle_lifecycle_lock);
     return result;
 }
+#ifdef GOW3_EMBEDDED_HOST
+int runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalidate) {
+#else
 void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalidate) {
+#endif
     pthread_mutex_lock(&toggle_lifecycle_lock);
     const char *toggles=getenv("SPARTAN_TOGGLE_FILE");
     if (toggles && !toggle_running && !toggle_closed) {
@@ -1139,13 +1143,20 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
         write_unlock();
         pthread_mutex_unlock(&vma_transaction);
         fputs("STOP: GPU hook registration allocation failed\n",stderr);
+#ifdef GOW3_EMBEDDED_HOST
+        return 0; // No hooks installed, no locks held; caller owns failure.
+#else
         exit(21);
+#endif
     }
     hook_map=map; hook_unmap=unmap; hook_invalidate=invalidate;
     for (size_t i=0;i<vma_count;++i) if (vmas[i].kind!=KIND_RESERVED) queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
     write_unlock();
     flush_hooks();
     pthread_mutex_unlock(&vma_transaction);
+#ifdef GOW3_EMBEDDED_HOST
+    return 1;
+#endif
 }
 #ifdef GOW3_UWP
 /* External precondition: all callers that can queue or execute GPU hooks
