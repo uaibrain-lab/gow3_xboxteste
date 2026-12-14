@@ -71,18 +71,33 @@ static int uwp_swap_transfer(uint64_t physical,void *data,int write) {
                   : ReadFile(uwp_swap_file,data,(DWORD)PAGE,&done,&offset);
     return ok && done==PAGE;
 }
-static void uwp_swap_split(UwpPage *page) {
-    if(page->split) return;
-    for(unsigned i=0;i<3;++i)
-        if(!VirtualFree((void *)(page->address+i*4096),4096,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
-            uwp_fail("swap placeholder split",page->address);
+/* split: 0 = whole placeholder, 1 = all four isolated, 2 = partial.
+ * Re-query each remaining reservation after a failed split. No mapped
+ * view is installed until all four subpages are individually reserved. */
+static int uwp_swap_split(UwpPage *page) {
+    if(page->split==1) return 1;
+    for(unsigned i=0;i<4;++i) {
+        uintptr_t at=page->address+i*4096;
+        MEMORY_BASIC_INFORMATION info;
+        if(!VirtualQuery((void*)at,&info,sizeof(info)) ||
+           info.State!=MEM_RESERVE || (uintptr_t)info.AllocationBase!=at ||
+           (uintptr_t)info.BaseAddress!=at || info.RegionSize<4096 ||
+           info.RegionSize>PAGE-i*4096) return 0;
+        if(info.RegionSize>4096) {
+            if(!VirtualFree((void*)at,4096,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
+                return 0;
+            page->split=2;
+        }
+    }
     page->split=1;
+    return 1;
 }
-static void uwp_swap_coalesce(UwpPage *page) {
-    if(!page->split) return;
-    if(!VirtualFree((void *)page->address,PAGE,MEM_RELEASE|MEM_COALESCE_PLACEHOLDERS))
-        uwp_fail("swap placeholder coalesce",page->address);
+static int uwp_swap_coalesce(UwpPage *page) {
+    if(!page->split) return 1;
+    if(!VirtualFree((void*)page->address,PAGE,MEM_RELEASE|MEM_COALESCE_PLACEHOLDERS))
+        return 0;
     page->split=0;
+    return 1;
 }
 /* Caller holds the VM and commit locks. Preserve actual host protections,
  * including GPU restrictions, on any failure before a mapping is removed. */
@@ -204,7 +219,7 @@ static int uwp_swap_page_in(UwpPage *page) {
     UwpPhysical *physical=&uwp_physical[page->physical/PAGE];
     /* Negative means a required page could not be restored, but all
      * published frame/view ownership remains accurate. */
-    if(!uwp_swap_bytes(page->physical)) return -1;
+    if(!uwp_swap_split(page) || !uwp_swap_bytes(page->physical)) return -1;
     unsigned before=page->view_mask;
     for(unsigned i=0;i<4;++i) {
         if((page->view_mask&(1u<<i)) || !page->protection[i]) continue;
@@ -290,7 +305,9 @@ static uint64_t uwp_swap_page_out_locked(uint64_t bytes,UwpPage *exclude,int inc
         page->placed=0;
         page->kind=4;
         page->committed=0;
-        uwp_swap_split(page);
+        /* Disk bytes become authoritative immediately after release.
+         * Split lazily on page-in; no OS failure after freeing the only
+         * resident mapping can prevent publication of disk ownership. */
         if(!physical->disk) { physical->disk=1; ++uwp_swap_disk_pages; }
         released+=PAGE; uwp_swap_out+=PAGE;
     }

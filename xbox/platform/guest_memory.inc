@@ -31,11 +31,16 @@ static DWORD win_prot(int prot) {
     if(prot&PROT_WRITE) return PAGE_READWRITE;
     return (prot&PROT_READ) ? PAGE_READONLY : PAGE_NOACCESS;
 }
-static void uwp_apply_protection(UwpPage *page) {
+static int uwp_try_apply_protection(UwpPage *page) {
     for(unsigned i=0;i<4;++i) {
         DWORD old;
-        if(!VirtualProtectFromApp((void *)(page->address+i*4096),4096,win_prot(page->protection[i]),&old)) uwp_fail("page protection",page->address+i*4096);
+        if(!VirtualProtectFromApp((void *)(page->address+i*4096),4096,
+                                 win_prot(page->protection[i]),&old)) return 0;
     }
+    return 1;
+}
+static void uwp_apply_protection(UwpPage *page) {
+    if(!uwp_try_apply_protection(page)) uwp_fail("page protection",page->address);
 }
 static void uwp_fail(const char *what,uintptr_t address) {
     fprintf(stderr,"STOP: UWP %s at %p, error %lu\n",what,(void *)address,GetLastError());
@@ -251,11 +256,7 @@ static int uwp_promote(UwpPhysical *physical,uint64_t offset) {
                 }
             }
             memcpy(snapshot,alias,PAGE);
-            if(owner->split) {
-                if(!VirtualFree((void*)owner->address,PAGE,MEM_RELEASE|MEM_COALESCE_PLACEHOLDERS))
-                    goto failed;
-                owner->split=0;
-            }
+            if(!uwp_swap_coalesce(owner)) goto failed;
         } else {
             if(uwp_commit(owner)<0) goto failed;
             DWORD old[4]; unsigned changed=0;
@@ -313,35 +314,63 @@ static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64
            (p->references>1 || p->owner!=address+n) &&
            uwp_promote(p,offset+n)) return -1;
     }
+    /* A fresh destination range can be rolled back without replacing
+     * old guest ownership. Existing MAP_FIXED replacements still require
+     * the stricter fail-closed path if a destructive operation fails. */
+    int fresh=1;
+    for(uint64_t n=0;n<size;n+=PAGE)
+        if(uwp_page(address+n)->mapped) { fresh=0; break; }
     int pageable=0;
     if(size>=(UINT64_C(256)<<20) && offset<POOL_SIZE && !(prot&PROT_EXEC))
         for(unsigned i=0;i<LIMIT;++i)
             if(blocks[i].used && blocks[i].type==3 && blocks[i].start<=offset && offset-blocks[i].start<blocks[i].size) { pageable=1; break; }
-    for(uint64_t n=0;n<size;n+=PAGE) {
+    uint64_t n=0;
+    for(;n<size;n+=PAGE) {
         UwpPage *page=uwp_page(address+n);
         if(page->mapped) uwp_detach(page,1);
         if(reserved) continue;
         UwpPhysical *physical=&uwp_physical[(offset+n)/PAGE];
         if(physical->references && uwp_promote(physical,offset+n)) uwp_fail("alias section resource limit",page->address);
-        if(physical->section || !physical->disk) uwp_swap_coalesce(page);
-        if((physical->section || physical->disk) && !uwp_isolate(page))
+        if((physical->section || !physical->disk) && !uwp_swap_coalesce(page)) {
+            if(fresh) goto rollback_fresh;
+            uwp_fail("destination placeholder coalesce",page->address);
+        }
+        if((physical->section || physical->disk) && !uwp_isolate(page)) {
+            if(fresh) goto rollback_fresh;
             uwp_fail("destination placeholder isolation",page->address);
+        }
         if(physical->section) {
-            if(!MapViewOfFile3FromApp(physical->section,GetCurrentProcess(),(void *)page->address,0,PAGE,MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,NULL,0)) uwp_fail("physical alias map",page->address);
+            if(!MapViewOfFile3FromApp(physical->section,GetCurrentProcess(),(void *)page->address,0,PAGE,MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,NULL,0)) {
+                if(fresh) goto rollback_fresh;
+                uwp_fail("physical alias map",page->address);
+            }
             page->kind=2;
         } else if(physical->disk) {
             page->kind=4;
-            uwp_swap_split(page);
         } else {
             page->kind=1;
         }
         page->mapped=1; page->physical=offset+n; page->pageable=pageable; page->committed=0;
         for(unsigned i=0;i<4;++i) page->protection[i]=prot;
-        if(page->kind==2) uwp_apply_protection(page);
         if(!physical->owner) physical->owner=page->address;
         ++physical->references;
+        if(page->kind==2 && !uwp_try_apply_protection(page)) {
+            if(!fresh) uwp_fail("destination alias protection",page->address);
+            n+=PAGE; /* include this installed, tracked view in rollback */
+            goto rollback_fresh;
+        }
     }
     return 0;
+rollback_fresh:
+    /* No prior VMA was overwritten. VM write lock excludes pager
+     * publication; reclaim only this operation's successfully installed
+     * mappings. Preserve shared backing and all pre-existing aliases. */
+    while(n) {
+        n-=PAGE;
+        UwpPage *page=uwp_page(address+n);
+        if(page->mapped) uwp_detach(page,1);
+    }
+    return -1;
 }
 static int host_unmap(uintptr_t address,uint64_t size) {
     for(uintptr_t at=address;at<address+size;at+=PAGE) { UwpPage *page=uwp_page(at); if(page) uwp_detach(page,1); }
