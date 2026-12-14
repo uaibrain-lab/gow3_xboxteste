@@ -627,7 +627,7 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
 }
 static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int flags) {
     if (!inout || !size || size%PAGE || (prot & ~0x37)) return INVALID;
-    if (flexible_bytes+size>FLEXIBLE_SIZE || pool()) return NO_MEMORY;
+    if (flexible_bytes>FLEXIBLE_SIZE || size>FLEXIBLE_SIZE-flexible_bytes || pool()) return NO_MEMORY;
     uint64_t phys=flex_alloc(size);
     if (phys==UINT64_MAX) return NO_MEMORY;
     int32_t result=place(inout,size,prot,flags,PAGE,KIND_FLEXIBLE,0,phys);
@@ -652,6 +652,7 @@ static ABI int32_t release_flexible(void *address, uint64_t size) { return direc
  * ENODEV (no guest file descriptor can be mapped). */
 static ABI void *posix_mmap(void *address, uint64_t size, int prot, int flags, int fd, int64_t offset) {
     if (!(flags & 0x1000) || fd!=-1 || offset) { *runtime_errno()=19; return (void *)-1; }
+    if(!size || size>UINT64_MAX-(PAGE-1)) { *runtime_errno()=22; return (void *)-1; }
     void *out=address;
     int32_t r=map_flexible(&out,(size+PAGE-1)&~(PAGE-1),prot,flags & 0x10);
     if (r) { *runtime_errno()=12; return (void *)-1; }

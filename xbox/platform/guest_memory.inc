@@ -220,46 +220,86 @@ static int uwp_promote(UwpPhysical *physical,uint64_t offset) {
     void *alias=MapViewOfFile3FromApp(section,GetCurrentProcess(),NULL,0,PAGE,0,PAGE_READWRITE,NULL,0);
     if(!alias) { CloseHandle(section); return -1; }
     UwpPage *owner=uwp_page(physical->owner);
-    DWORD old;
+    unsigned char *snapshot=NULL;
     if(owner) {
+        /* Reserve rollback storage before destroying any live mapping.
+         * A failed replacement can then be represented as an ordinary
+         * lazy private page, with all original bytes still owned. */
+        snapshot=malloc(PAGE);
+        if(!snapshot) goto failed;
         if(owner->kind==3||owner->kind==4) {
-            /* When the eviction/verification fails, the original page
-             * remains represented by its resident frame or disk backing.
-             * Do not publish the new section until the data is verified. */
             if(!uwp_swap_unmap_view(owner) ||
-               !uwp_swap_transfer(owner->physical,alias,0)) {
-                UnmapViewOfFile(alias); CloseHandle(section); return -1;
-            }
+               !uwp_swap_transfer(owner->physical,alias,0)) goto failed;
             if(physical->hash_valid) {
                 ++uwp_swap_hash_checks;
                 if(uwp_swap_hash(alias)!=physical->hash) {
                     ++uwp_swap_hash_errors;
-                    UnmapViewOfFile(alias); CloseHandle(section); return -1;
+                    goto failed;
                 }
             }
+            memcpy(snapshot,alias,PAGE);
+            if(owner->split) {
+                if(!VirtualFree((void*)owner->address,PAGE,MEM_RELEASE|MEM_COALESCE_PLACEHOLDERS))
+                    goto failed;
+                owner->split=0;
+            }
         } else {
-            if(uwp_commit(owner)<0) { UnmapViewOfFile(alias); CloseHandle(section); return -1; }
-            if(!VirtualProtectFromApp((void *)owner->address,PAGE,PAGE_READONLY,&old)) uwp_fail("alias promotion read",owner->address);
-            memcpy(alias,(void *)owner->address,PAGE);
-            if(!VirtualFree((void *)owner->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) uwp_fail("alias promotion release",owner->address);
+            if(uwp_commit(owner)<0) goto failed;
+            DWORD old[4]; unsigned changed=0;
+            if(!uwp_swap_try_freeze(owner,15,old,&changed)) goto failed;
+            memcpy(snapshot,(void*)owner->address,PAGE);
+            memcpy(alias,snapshot,PAGE);
+            if(!VirtualFree((void*)owner->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) {
+                uwp_swap_restore_protection(owner,changed,old);
+                goto failed;
+            }
             owner->placed=0;
         }
-        uwp_swap_coalesce(owner);
-        if(!MapViewOfFile3FromApp(section,GetCurrentProcess(),(void *)owner->address,0,PAGE,MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,NULL,0)) uwp_fail("canonical alias map",owner->address);
+        if(!MapViewOfFile3FromApp(section,GetCurrentProcess(),(void*)owner->address,0,PAGE,
+                                 MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,NULL,0)) {
+            /* The isolated placeholder remains. Publish the saved bytes
+             * as lazy-private backing, not a section that never mapped.
+             * Subsequent commit or terminal teardown can handle it. */
+            free(physical->saved);
+            physical->saved=snapshot; snapshot=NULL;
+            owner->kind=1; owner->committed=0; owner->placed=0;
+            owner->view_mask=0; owner->isolated=1;
+            if(physical->disk) { physical->disk=0; --uwp_swap_disk_pages; }
+            physical->hash_valid=0;
+            goto failed;
+        }
         uwp_apply_protection(owner);
         owner->kind=2;
         owner->committed=0;
+    } else if(physical->saved) {
+        memcpy(alias,physical->saved,PAGE);
     }
+    free(snapshot);
+    free(physical->saved); physical->saved=NULL;
     UnmapViewOfFile(alias);
     physical->section=section;
     if(physical->disk) { physical->disk=0; --uwp_swap_disk_pages; }
     physical->hash_valid=0;
     (void)offset; ++uwp_aliases;
     return 0;
+failed:
+    free(snapshot);
+    UnmapViewOfFile(alias);
+    CloseHandle(section);
+    return -1;
 }
 static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64_t offset) {
     if(!reserved && pool()) return -1;
     if(uwp_reserve(address,size)) return -1;
+    /* Promotion is fallible. Do it before detaching any destination
+     * mapping or changing VMA ownership. A sole mapping replaced at
+     * exactly its own address will be detached before it is reused. */
+    if(!reserved) for(uint64_t n=0;n<size;n+=PAGE) {
+        UwpPhysical *p=&uwp_physical[(offset+n)/PAGE];
+        if(p->references && !p->section &&
+           (p->references>1 || p->owner!=address+n) &&
+           uwp_promote(p,offset+n)) return -1;
+    }
     int pageable=0;
     if(size>=(UINT64_C(256)<<20) && offset<POOL_SIZE && !(prot&PROT_EXEC))
         for(unsigned i=0;i<LIMIT;++i)
