@@ -22,21 +22,61 @@ namespace Libraries::AvPlayer {
 // decoders have ended. Never free its guest image on that basis alone.
 static std::atomic<unsigned> live_players{0};
 static std::mutex player_registry_mutex;
-static std::vector<AvPlayer*> players;
+struct PlayerEntry {
+    AvPlayer* player;
+    size_t users=0;
+};
+static std::vector<PlayerEntry> players;
 static bool register_player(AvPlayer* player) {
     try {
         std::lock_guard lock(player_registry_mutex);
-        players.push_back(player);
+        players.push_back({player,0});
         live_players.fetch_add(1,std::memory_order_release);
         return true;
     } catch (...) { return false; }
 }
-static bool claim_player(AvPlayer* player) {
+// Keep the player alive for every exported operation. The registry lock is
+// never held across a player call, a guest callback or a worker join.
+class PlayerCall {
+public:
+    explicit PlayerCall(AvPlayer* player) {
+        // Resource callbacks can be invoked under source and file locks.
+        // Reject synchronous reentry instead of waiting on our own locks.
+        if(AvGuestCallbackScope::ResourceActive()) return;
+        std::lock_guard lock(player_registry_mutex);
+        for(auto& entry:players) {
+            if(entry.player==player) {
+                ++entry.users;
+                held=player;
+                break;
+            }
+        }
+    }
+    ~PlayerCall() {
+        if(!held) return;
+        std::lock_guard lock(player_registry_mutex);
+        for(auto& entry:players) {
+            if(entry.player==held) { --entry.users; break; }
+        }
+    }
+    PlayerCall(const PlayerCall&)=delete;
+    PlayerCall& operator=(const PlayerCall&)=delete;
+    explicit operator bool() const { return held!=nullptr; }
+private:
+    AvPlayer* held=nullptr;
+};
+static s32 claim_player(AvPlayer* player) {
     std::lock_guard lock(player_registry_mutex);
     for (auto it=players.begin();it!=players.end();++it) {
-        if (*it==player) { players.erase(it); return true; }
+        if (it->player==player) {
+            // Never wait on a concurrent caller: it may itself be waiting
+            // for an AV worker or synchronous callback. Caller may retry.
+            if(it->users) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+            players.erase(it);
+            return ORBIS_OK;
+        }
     }
-    return false;
+    return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
 }
 extern "C" int gow3_avplayer_quiescent(void) {
     return live_players.load(std::memory_order_acquire)==0;
@@ -51,7 +91,8 @@ extern "C" int gow3_avplayer_shutdown_orphans_quiescent(void) {
         {
             std::lock_guard lock(player_registry_mutex);
             if (players.empty()) break;
-            player=players.back();
+            if(players.back().users) return 0;
+            player=players.back().player;
             players.pop_back();
         }
         AvOrphanCleanupScope terminal;
@@ -67,6 +108,10 @@ s32 PS4_SYSV_ABI sceAvPlayerAddSource(AvPlayerHandle handle, const char* filenam
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->AddSource(filename);
 }
 
@@ -77,6 +122,10 @@ s32 PS4_SYSV_ABI sceAvPlayerAddSourceEx(AvPlayerHandle handle, AvPlayerUriType u
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
     const auto path = std::string_view(source_details->uri.name, source_details->uri.length);
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->AddSourceEx(path, source_details->source_type);
 }
 
@@ -94,7 +143,8 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
     // A guest callback cannot synchronously destroy the worker that is
     // invoking it. Return a real error; the external game owner may retry.
     if(Kernel::Thread::InWorker() || AvGuestCallbackScope::Active()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
-    if (!claim_player(handle)) return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
+    const s32 claim=claim_player(handle);
+    if(claim!=ORBIS_OK) return claim;
 #endif
     delete handle;
 #ifdef GOW3_EMBEDDED_HOST
@@ -108,6 +158,10 @@ u64 PS4_SYSV_ABI sceAvPlayerCurrentTime(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return 0;
+#endif
     return handle->CurrentTime();
 }
 
@@ -124,6 +178,10 @@ s32 PS4_SYSV_ABI sceAvPlayerEnableStream(AvPlayerHandle handle, u32 stream_id) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->EnableStream(stream_id);
 }
 
@@ -132,6 +190,10 @@ bool PS4_SYSV_ABI sceAvPlayerGetAudioData(AvPlayerHandle handle, AvPlayerFrameIn
     if (handle == nullptr || p_info == nullptr) {
         return false;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return false;
+#endif
     return handle->GetAudioData(*p_info);
 }
 
@@ -141,6 +203,10 @@ s32 PS4_SYSV_ABI sceAvPlayerGetStreamInfo(AvPlayerHandle handle, u32 stream_id,
     if (handle == nullptr || p_info == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->GetStreamInfo(stream_id, *p_info);
 }
 
@@ -149,6 +215,10 @@ bool PS4_SYSV_ABI sceAvPlayerGetVideoData(AvPlayerHandle handle, AvPlayerFrameIn
     if (handle == nullptr || video_info == nullptr) {
         return false;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return false;
+#endif
     return handle->GetVideoData(*video_info);
 }
 
@@ -158,6 +228,10 @@ bool PS4_SYSV_ABI sceAvPlayerGetVideoDataEx(AvPlayerHandle handle,
     if (handle == nullptr || video_info == nullptr) {
         return false;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return false;
+#endif
     return handle->GetVideoData(*video_info);
 }
 
@@ -176,7 +250,7 @@ AvPlayerHandle PS4_SYSV_ABI sceAvPlayerInit(AvPlayerInitData* data) {
     }
 
 #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_guest_stop_requested()) return nullptr;
+    if(runtime_guest_stop_requested() || AvGuestCallbackScope::ResourceActive()) return nullptr;
     try {
         auto player=std::make_unique<AvPlayer>(*data);
         if (!register_player(player.get())) return nullptr;
@@ -210,7 +284,7 @@ s32 PS4_SYSV_ABI sceAvPlayerInitEx(const AvPlayerInitDataEx* p_data, AvPlayerHan
     data.auto_start = p_data->auto_start;
 
 #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_guest_stop_requested()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+    if(runtime_guest_stop_requested() || AvGuestCallbackScope::ResourceActive()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
     *p_player=nullptr;
     try {
         auto player=std::make_unique<AvPlayer>(data);
@@ -228,6 +302,10 @@ bool PS4_SYSV_ABI sceAvPlayerIsActive(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return false;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return false;
+#endif
     return handle->IsActive();
 }
 
@@ -244,6 +322,10 @@ s32 PS4_SYSV_ABI sceAvPlayerPause(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->Pause();
 }
 
@@ -252,6 +334,10 @@ s32 PS4_SYSV_ABI sceAvPlayerPostInit(AvPlayerHandle handle, AvPlayerPostInitData
     if (handle == nullptr || data == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->PostInit(*data);
 }
 
@@ -265,6 +351,10 @@ s32 PS4_SYSV_ABI sceAvPlayerResume(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->Resume();
 }
 
@@ -273,6 +363,10 @@ s32 PS4_SYSV_ABI sceAvPlayerSetAvSyncMode(AvPlayerHandle handle, AvPlayerAvSyncM
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->SetAvSyncMode(sync_mode);
 }
 
@@ -286,6 +380,10 @@ s32 PS4_SYSV_ABI sceAvPlayerSetLooping(AvPlayerHandle handle, bool loop_flag) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     if (!handle->SetLooping(loop_flag)) {
         return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
     }
@@ -309,6 +407,10 @@ s32 PS4_SYSV_ABI sceAvPlayerStart(AvPlayerHandle handle) {
     if (AvGuestCallbackScope::Active() || runtime_guest_stop_requested())
         return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->Start();
 }
 
@@ -320,6 +422,10 @@ s32 PS4_SYSV_ABI sceAvPlayerStop(AvPlayerHandle handle) {
 #ifdef GOW3_EMBEDDED_HOST
     // Avoid a decoder or callback synchronously waiting for itself.
     if(Kernel::Thread::InWorker() || AvGuestCallbackScope::Active()) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
 #endif
     // spartanport: guest code calls this and cannot unwind a C++ exception.
     try {
@@ -335,6 +441,10 @@ s32 PS4_SYSV_ABI sceAvPlayerStreamCount(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    PlayerCall call(handle);
+    if(!call) return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+#endif
     return handle->GetStreamCount();
 }
 
