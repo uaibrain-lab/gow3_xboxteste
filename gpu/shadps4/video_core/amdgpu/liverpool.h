@@ -98,6 +98,15 @@ public:
     // Call only after all command/flip/copy producers are quiescent and GPU
     // submissions and deferred signals are retired. Keeps the object alive.
     void StopCommandProcessor();
+#ifdef GOW3_EMBEDDED_HOST
+    // Terminal only, after the coordinator proves all guest/HLE callers
+    // drained. Retire unissued guest packets through normal coroutine cleanup,
+    // but keep the command processor and actual submitted GPU work alive.
+    void CancelGuestPacketsForHost() noexcept {
+        discard_guest_packets.store(true,std::memory_order_release);
+        submit_cv.notify_all();
+    }
+#endif
 
     void SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb);
     void SubmitAsc(u32 gnm_vqid, std::span<const u32> acb);
@@ -235,6 +244,16 @@ private:
     template <bool is_indirect = false>
     Task ProcessCompute(std::span<const u32> acb, u32 vqid);
 
+    bool DiscardGuestPackets() const noexcept {
+#ifdef GOW3_EMBEDDED_HOST
+        return discard_guest_packets.load(std::memory_order_acquire);
+#else
+        return false;
+#endif
+    }
+#ifdef GOW3_EMBEDDED_HOST
+    std::atomic<bool> discard_guest_packets{false};
+#endif
     void ProcessCommands();
     void Process(std::stop_token stoken);
 
