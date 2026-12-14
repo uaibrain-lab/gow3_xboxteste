@@ -110,23 +110,36 @@ static int uwp_reserve(uintptr_t address,uint64_t size) {
     return 0;
 }
 // Splits this page out of a larger unused placeholder, so it can be replaced on its own.
-static void uwp_isolate(UwpPage *page) {
-    if(page->isolated) return;
+static int uwp_isolate(UwpPage *page) {
+    if(page->isolated) return 1;
     MEMORY_BASIC_INFORMATION info;
-    if(!VirtualQuery((void *)page->address,&info,sizeof(info)) || info.State!=MEM_RESERVE) uwp_fail("placeholder query",page->address);
-    uintptr_t base=(uintptr_t)info.AllocationBase,end=page->address+info.RegionSize;
-    if(base<page->address && !VirtualFree((void *)base,page->address-base,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
-        uwp_fail("splitting placeholder",page->address);
-    if(end>page->address+PAGE && !VirtualFree((void *)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
-        uwp_fail("splitting placeholder",page->address);
+    if(!VirtualQuery((void*)page->address,&info,sizeof(info)) || info.State!=MEM_RESERVE)
+        return 0;
+    uintptr_t base=(uintptr_t)info.AllocationBase;
+    if(base>page->address || info.RegionSize>UINTPTR_MAX-page->address ||
+       info.RegionSize<PAGE) return 0;
+    if(base<page->address &&
+       !VirtualFree((void*)base,page->address-base,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
+        return 0;
+    /* After a successful leading split, query again. If the trailing split
+     * fails, both reservations are still tracked by the same page table;
+     * a retry discovers the actual remaining placeholder rather than
+     * attempting to split an already separated range. */
+    if(!VirtualQuery((void*)page->address,&info,sizeof(info)) ||
+       info.State!=MEM_RESERVE || (uintptr_t)info.AllocationBase!=page->address ||
+       info.RegionSize<PAGE) return 0;
+    if(info.RegionSize>PAGE &&
+       !VirtualFree((void*)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
+        return 0;
     page->isolated=1;
+    return 1;
 }
 static int uwp_commit(UwpPage *page) {
     if(page->kind==4||page->kind==3) return uwp_swap_page_in(page);
     if(page->kind!=1) return 0;
     if(page->committed) return 0;
     if(!page->placed) {
-        uwp_isolate(page);
+        if(!uwp_isolate(page)) return -1;
         if(!VirtualAlloc2FromApp(NULL,(void *)page->address,PAGE,MEM_RESERVE|MEM_REPLACE_PLACEHOLDER,PAGE_NOACCESS,NULL,0)) return -1;
         page->placed=1;
     }
@@ -311,7 +324,8 @@ static int host_map(uintptr_t address,uint64_t size,int prot,int reserved,uint64
         UwpPhysical *physical=&uwp_physical[(offset+n)/PAGE];
         if(physical->references && uwp_promote(physical,offset+n)) uwp_fail("alias section resource limit",page->address);
         if(physical->section || !physical->disk) uwp_swap_coalesce(page);
-        if(physical->section || physical->disk) uwp_isolate(page);
+        if((physical->section || physical->disk) && !uwp_isolate(page))
+            uwp_fail("destination placeholder isolation",page->address);
         if(physical->section) {
             if(!MapViewOfFile3FromApp(physical->section,GetCurrentProcess(),(void *)page->address,0,PAGE,MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,NULL,0)) uwp_fail("physical alias map",page->address);
             page->kind=2;
