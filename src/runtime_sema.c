@@ -227,8 +227,16 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
     pthread_mutex_unlock(&lock);
     return result;
 }
-static ABI int32_t sem_wait(uint32_t id,int32_t need,uint32_t *timeout) { return wait_count(id,need,timeout,1,(uintptr_t)__builtin_return_address(0)); }
-static ABI int32_t sem_poll(uint32_t id,int32_t need) { return wait_count(id,need,NULL,0,0); }
+static int32_t finish_guest_wait(int32_t result) {
+#ifdef GOW3_EMBEDDED_HOST
+    // Only after wait_count has unlinked its waiter, closed its native
+    // event and released the registry lock. Do not jump across a live wait.
+    if(result && runtime_guest_stop_requested()) runtime_guest_stop_poll_safe();
+#endif
+    return result;
+}
+static ABI int32_t sem_wait(uint32_t id,int32_t need,uint32_t *timeout) { return finish_guest_wait(wait_count(id,need,timeout,1,(uintptr_t)__builtin_return_address(0))); }
+static ABI int32_t sem_poll(uint32_t id,int32_t need) { return finish_guest_wait(wait_count(id,need,NULL,0,0)); }
 static ABI int32_t sem_signal(uint32_t id,int32_t count) {
     pthread_mutex_lock(&lock);
     Sema *s=find(id);
