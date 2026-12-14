@@ -346,9 +346,11 @@ int runtime_thread_detach_host_current(void) {
     if (!t) return 1;
     if (!t->host_owned) return 0;
 #ifdef GOW3_EMBEDDED_HOST
-    if (runtime_guest_stop_requested() &&
-        (!runtime_mutex_release_held_current() || !runtime_rwlock_release_held_current()))
-        return 0;
+    if (runtime_guest_stop_requested()) {
+        const int mutex_ok=runtime_mutex_release_held_current();
+        const int rwlock_ok=runtime_rwlock_release_held_current();
+        if(!mutex_ok || !rwlock_ok) return 0;
+    }
 #endif
     if (tls_slot!=TLS_OUT_OF_INDEXES && !TlsSetValue(tls_slot,NULL)) return 0;
     runtime_thread_release_module_tls_current();
@@ -642,11 +644,15 @@ static void *host_start(void *p) {
 #endif
 #ifdef GOW3_UWP
 #ifdef GOW3_EMBEDDED_HOST
-    if (runtime_guest_stop_requested() &&
-        (!runtime_mutex_release_held_current() || !runtime_rwlock_release_held_current())) {
-        // Keep finished false. Native exit alone is not a clean drain.
-        fputs("STOP: guest worker lock release failed\n",stderr);
-        return t->result;
+    if (runtime_guest_stop_requested()) {
+        const int mutex_ok=runtime_mutex_release_held_current();
+        const int rwlock_ok=runtime_rwlock_release_held_current();
+        if(!mutex_ok || !rwlock_ok) {
+            // Do not abandon the second lock class on the first failure.
+            // Native exit alone still does not prove a clean drain.
+            fprintf(stderr,"STOP: guest worker lock release failed (mutex=%d rwlock=%d)\n",mutex_ok,rwlock_ok);
+            return t->result;
+        }
     }
 #endif
     runtime_thread_release_module_tls_current();
@@ -894,7 +900,10 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
 static ABI int32_t thread_yield(void) {
     runtime_thread_count_yield(0);
 #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_guest_stop_requested()) return ERR(85);
+    if(runtime_guest_stop_requested()) {
+        runtime_guest_stop_poll_safe();
+        return ERR(85);
+    }
 #endif
     sched_yield(); return 0;
 }
