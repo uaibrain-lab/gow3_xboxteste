@@ -204,21 +204,38 @@ static int uwp_detach(UwpPage *page,int preserve) {
     if(page->kind==1) {
         unsigned char *saved=NULL;
         DWORD old[4]; unsigned changed=0;
-        /* preserve==2 retains flexible backing until the whole VMA
-         * transaction commits; ordinary direct unmap retains direct bytes. */
-        if(preserve && (preserve==2 || page->physical<POOL_SIZE) && page->committed) {
-            saved=malloc(PAGE);
-            if(!saved) return -1;
+        int disk_snapshot=0;
+        uint64_t hash=0;
+        /* preserve>=2 retains flexible backing until VMA commit.
+         * Mode 3 spills unpinned private bytes to the existing temporary
+         * swap file, avoiding large additional RAM snapshots. */
+        if(preserve && (preserve>=2 || page->physical<POOL_SIZE) && page->committed) {
+            disk_snapshot=preserve==3 && !physical->pinned && !physical->frame;
+            if(!disk_snapshot) {
+                saved=malloc(PAGE);
+                if(!saved) return -1;
+            }
             if(!uwp_swap_try_freeze(page,15,old,&changed)) { free(saved); return -1; }
-            memcpy(saved,(void*)page->address,PAGE);
+            if(disk_snapshot) {
+                hash=uwp_swap_hash((void*)page->address);
+                if(!uwp_swap_transfer(page->physical,(void*)page->address,1)) {
+                    physical->hash_valid=0;
+                    uwp_swap_restore_protection(page,changed,old);
+                    return -1;
+                }
+            } else memcpy(saved,(void*)page->address,PAGE);
         }
         if(page->placed && !VirtualFree((void*)page->address,PAGE,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) {
             uwp_swap_restore_protection(page,changed,old);
             free(saved);
             return -1;
         }
-        if(saved) {
+        if(saved || disk_snapshot) {
             free(physical->saved); physical->saved=saved; ++uwp_snapshots;
+            if(disk_snapshot) {
+                if(!physical->disk) { physical->disk=1; ++uwp_swap_disk_pages; }
+                physical->hash=hash; physical->hash_valid=1;
+            }
         }
         page->placed=0;
     } else if(page->kind==3||page->kind==4) {
@@ -347,16 +364,35 @@ static int uwp_replace_range(uintptr_t address,uint64_t size,int prot,int reserv
     /* Only occupied replacements need a journal. Capture logical page
      * identity after promotion, before any destination is removed.
      * Backing remains owned by the physical table until VMA commit. */
-    UwpPage *journal=NULL;
+    typedef struct { size_t index; uint64_t physical; int protection[4],pageable; } Undo;
+    Undo *journal=NULL;
     const size_t first=uwp_index(address),count=uwp_index(address+size)-first;
     if(!unmap_only && count!=size/PAGE) return -1;
-    for(size_t i=0;i<count;++i) if(uwp_pages[first+i].mapped) {
-        if(count>SIZE_MAX/sizeof(*journal)) return -1;
-        journal=malloc(count*sizeof(*journal));
-        if(!journal) return -1;
-        memcpy(journal,uwp_pages+first,count*sizeof(*journal));
-        break;
+    size_t occupied=0,private_pages=0;
+    for(size_t i=0;i<count;++i) {
+        UwpPage *p=&uwp_pages[first+i];
+        if(!p->mapped) continue;
+        ++occupied;
+        if(p->kind==1 && p->committed && !uwp_physical[p->physical/PAGE].pinned)
+            ++private_pages;
     }
+    if(occupied) {
+        if(occupied>SIZE_MAX/sizeof(*journal)) return -1;
+        journal=malloc(occupied*sizeof(*journal));
+        if(!journal) return -1;
+        size_t j=0;
+        for(size_t i=0;i<count;++i) {
+            UwpPage *p=&uwp_pages[first+i];
+            if(!p->mapped) continue;
+            journal[j]=(Undo){.index=i,.physical=p->physical,.pageable=p->pageable};
+            memcpy(journal[j++].protection,p->protection,sizeof(p->protection));
+        }
+    }
+    /* Prefer the existing disk backing for large committed ranges. If
+     * swap is unavailable retain the ordinary RAM path rather than
+     * impose an arbitrary limit on valid game allocations. */
+    const int preserve=private_pages>(UINT64_C(16)<<20)/PAGE &&
+                       !uwp_swap_eviction_failed && uwp_swap_open() ? 3 : 2;
     int pageable=0;
     if(size>=(UINT64_C(256)<<20) && offset<POOL_SIZE && !(prot&PROT_EXEC))
         for(unsigned i=0;i<LIMIT;++i)
@@ -365,7 +401,7 @@ static int uwp_replace_range(uintptr_t address,uint64_t size,int prot,int reserv
     size_t processed=0;
     for(size_t i=0;i<count;++i) {
         UwpPage *page=&uwp_pages[first+i];
-        if(page->mapped && uwp_detach(page,2)) goto rollback;
+        if(page->mapped && uwp_detach(page,preserve)) goto rollback;
         /* This destination has been detached (or was empty). Include it
          * even when attachment fails after publishing a partial view. */
         processed=i+1;
@@ -380,8 +416,8 @@ rollback:
         UwpPage *page=&uwp_pages[first+i-1];
         if(page->mapped && uwp_detach(page,2)) uwp_fail("replacement rollback detach",page->address);
     }
-    if(journal) for(size_t i=0;i<processed;++i) if(journal[i].mapped) {
-        UwpPage *page=&uwp_pages[first+i];
+    for(size_t i=0;i<occupied && journal[i].index<processed;++i) {
+        UwpPage *page=&uwp_pages[first+journal[i].index];
         if(uwp_attach(page,journal[i].physical,journal[i].pageable,journal[i].protection))
             uwp_fail("replacement rollback restore",page->address);
     }
