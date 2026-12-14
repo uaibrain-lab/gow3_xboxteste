@@ -80,11 +80,24 @@ static int held_unlock(GuestMutex *m) {
 }
 /* Only on the owning native thread after all its guest frames have returned.
  * A failed unlock is never converted into a successful drain. */
+int runtime_mutex_has_held_current(void) { return held_mutexes!=NULL; }
 int runtime_mutex_release_held_current(void) {
-    while (held_mutexes) {
-        if (!held_mutexes->depth || held_unlock(held_mutexes->mutex)) return 0;
+    int ok=1;
+    HeldMutex **link=&held_mutexes;
+    while(*link) {
+        HeldMutex *h=*link;
+        GuestMutex *m=h->mutex;
+        // A failed lock remains tracked. Continue releasing independent
+        // locks on this owner, without retrying a failed unlock forever.
+        while(*link==h) {
+            if(!h->depth || held_unlock(m)) {
+                ok=0;
+                link=&h->next;
+                break;
+            }
+        }
     }
-    return 1;
+    return ok;
 }
 static void register_mutex(GuestMutex *m) {
     pthread_mutex_lock(&sync_registry_lock);
