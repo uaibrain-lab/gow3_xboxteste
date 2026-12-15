@@ -61,6 +61,9 @@ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 /* One operation at a time per guest descriptor, not a global I/O lock.
  * Close cannot recycle the CRT handle while an operation is in flight. */
 static SRWLOCK fd_operation[MAX_FILES];
+/* Keep used/path published until durable close finishes. This separate
+ * marker also prevents a quiescent release from closing an in-flight FD. */
+static unsigned char file_closing[MAX_FILES];
 /* Mount lifetime covers path translation through actual I/O publication.
  * Lock order: save service -> mount lifetime -> file table -> mutation gate.
  * No file descriptor operation takes the mount lifetime lock. */
@@ -470,23 +473,32 @@ static int64_t fd_close_serialized(int fd) {
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
+#ifdef GOW3_EMBEDDED_HOST
+    /* do_close holds fd_operation[fd]. Keep the slot occupied and path
+     * visible to save unmount throughout fsync/close. Independent FDs
+     * and path lookups must not wait on this descriptor's disk I/O. */
+    file_closing[fd]=1;
+    pthread_mutex_unlock(&lock);
+#endif
     int error=0;
     if (f->host>=0) {
 #ifdef GOW3_UWP
-        if (f->writable && fsync(f->host)) { error=errno ? errno : EIO; durable_close_failed=1; }
+        if (f->writable && fsync(f->host)) error=errno ? errno : EIO;
 #endif
-        if (close(f->host)) {
-            if(!error) error=errno ? errno : EIO;
-#ifdef GOW3_UWP
-            /* Read-only descriptors also own native resources. Never retry
-             * an ambiguous CRT close or report a clean runtime release. */
-            durable_close_failed=1;
-#endif
-        }
+        if (close(f->host) && !error) error=errno ? errno : EIO;
     }
     free_listing(f->dir);
 #ifdef GOW3_EMBEDDED_HOST
+    pthread_mutex_lock(&lock);
+#endif
+#ifdef GOW3_UWP
+    /* Publish failure before clearing the slot or dropping its mutation
+     * lease. Read-only close failures also prevent clean runtime release. */
+    if(error) durable_close_failed=1;
+#endif
+#ifdef GOW3_EMBEDDED_HOST
     if(f->stop_mutation) runtime_stop_end_mutation();
+    file_closing[fd]=0;
 #endif
     *f=(File){0};
     pthread_mutex_unlock(&lock);
@@ -498,7 +510,11 @@ static int64_t fd_close_serialized(int fd) {
 int runtime_file_shutdown_quiescent(void) {
     pthread_mutex_lock(&lock);
     for (int fd=3;fd<MAX_FILES;++fd) {
-        if(file_reserved[fd]) { pthread_mutex_unlock(&lock); return 0; }
+        if(file_reserved[fd]
+#ifdef GOW3_EMBEDDED_HOST
+           || file_closing[fd]
+#endif
+        ) { pthread_mutex_unlock(&lock); return 0; }
     }
     for (int fd=3;fd<MAX_FILES;++fd) {
         File *f=&files[fd];
