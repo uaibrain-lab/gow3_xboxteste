@@ -38,6 +38,7 @@ static size_t created, deleted, acquired, signaled, timed_out;
 #ifdef GOW3_UWP
 static size_t active_waiters; /* includes waits on semaphores already deleted */
 static int sema_stop_requested;
+static int sema_release_completed;
 #ifdef GOW3_EMBEDDED_HOST
 static int sema_cleanup_failed;
 #endif
@@ -345,6 +346,7 @@ int runtime_sema_release_quiescent(void) {
         free(s);
         ++deleted;
     }
+    sema_release_completed=1;
     pthread_mutex_unlock(&lock);
     return 1;
 }
@@ -353,12 +355,13 @@ int runtime_sema_release_quiescent(void) {
  * monotonically increasing IDs to avoid aliasing stale semaphore handles. */
 int runtime_sema_reset_quiescent(void) {
     pthread_mutex_lock(&lock);
-    int ok=sema_stop_requested && !registry && !active_waiters;
+    int ok=sema_stop_requested && sema_release_completed && !registry && !active_waiters;
 #ifdef GOW3_EMBEDDED_HOST
     ok=ok && !sema_cleanup_failed;
 #endif
     if (ok) {
         sema_stop_requested=0;
+        sema_release_completed=0;
         created=deleted=acquired=signaled=timed_out=0;
     }
     pthread_mutex_unlock(&lock);

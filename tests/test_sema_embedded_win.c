@@ -50,6 +50,11 @@ int main(void) {
     poll_sema=(Count)runtime_sema_resolve("12wOHk8ywb0#libkernel");
     delete_sema=(Delete)runtime_sema_resolve("R1Jvn8bSCW8#libkernel");
     CHECK(create && wait_sema && signal_sema && poll_sema && delete_sema);
+    /* Even an empty session must complete release before rearm. */
+    CHECK(runtime_sema_request_stop());
+    CHECK(!runtime_sema_reset_quiescent());
+    CHECK(runtime_sema_release_quiescent());
+    CHECK(runtime_sema_reset_quiescent());
     for(int cycle=0;cycle<8;++cycle) {
         uint32_t id=0;
         CHECK(create(&id,"embedded",1,0,2,NULL)==0);
