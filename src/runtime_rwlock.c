@@ -103,7 +103,7 @@ enum Operation { READ, WRITE, TRY_READ, TRY_WRITE, TIMED_READ, TIMED_WRITE };
 static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time, uintptr_t caller) {
     if (!handle) return error(EINVAL);
 #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_guest_stop_requested()) return error(ECANCELED);
+    if(runtime_guest_stop_requested()) { runtime_guest_stop_poll_safe(); return error(ECANCELED); }
 #endif
     int writer=op==WRITE || op==TRY_WRITE || op==TIMED_WRITE;
     int attempt=op==TRY_READ || op==TRY_WRITE;
@@ -169,7 +169,11 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
         else { ++h->readers; ++reads; }
     }
     prune_locked(r,h);
-    pthread_mutex_unlock(&registry_lock); return error(e);
+    pthread_mutex_unlock(&registry_lock);
+#ifdef GOW3_EMBEDDED_HOST
+    if (e==ECANCELED) runtime_guest_stop_poll_safe(); /* as runtime_mutex.c */
+#endif
+    return error(e);
 }
 static ABI int32_t rw_read(Rwlock **r) { return acquire(r,READ,NULL,(uintptr_t)__builtin_return_address(0)); }
 static ABI int32_t rw_write(Rwlock **r) { return acquire(r,WRITE,NULL,(uintptr_t)__builtin_return_address(0)); }

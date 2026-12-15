@@ -24,9 +24,6 @@ static void uwp_fail(const char *what,uintptr_t address);
 static UwpPage *uwp_page(uintptr_t address);
 static int uwp_promote(UwpPhysical *physical,uint64_t offset);
 static DWORD win_prot(int prot) {
-#ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked()) prot &= ~PROT_EXEC;
-#endif
     if(prot&PROT_EXEC) return PAGE_EXECUTE_READ;
     if(prot&PROT_WRITE) return PAGE_READWRITE;
     return (prot&PROT_READ) ? PAGE_READONLY : PAGE_NOACCESS;
@@ -46,6 +43,7 @@ static void uwp_fail(const char *what,uintptr_t address) {
     fprintf(stderr,"STOP: UWP %s at %p, error %lu\n",what,(void *)address,GetLastError());
     fflush(stderr); TerminateProcess(GetCurrentProcess(),21); abort();
 }
+static int pool(void);
 #include "guest_swap.inc"
 static size_t uwp_index(uintptr_t address) {
     size_t lo=0,hi=uwp_count;
@@ -160,9 +158,6 @@ static int uwp_commit(UwpPage *page) {
 int runtime_memory_handle_commit_fault_at(uintptr_t address,int access,int guest_code) {
     if(uwp_commit_owned) return -1;
     read_lock();
-#ifdef GOW3_EMBEDDED_HOST
-    if(access==8 && runtime_stop_exec_revoked()) { read_unlock(); return 0; }
-#endif
     uwp_commit_acquire();
     UwpPage *page=uwp_page(address);
     int handled=0;

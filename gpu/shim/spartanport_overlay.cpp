@@ -86,6 +86,15 @@ std::atomic<bool> host_owns_menu{false};
 // 0 closed, 1 confirmation, 2 irrevocable/attempt, 3 deferred (nonmodal).
 std::atomic<int> host_exit_menu{0};
 bool host_exit_drawn=false; // protected by imgui_mutex
+// A save normally finishes within a second or two. When the game never closes
+// it, the player may leave it behind: the last committed save is untouched.
+constexpr s64 HostExitDiscardAfterMs=10000;
+std::atomic<s64> host_exit_deferred_at{0}; // steady clock ms, 0 = not deferred
+std::atomic<bool> host_exit_discard{false};
+s64 HostExitNow() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 #endif
 bool r3_down = false, l2_down = false;
 std::atomic<bool> loading{false};
@@ -1020,7 +1029,10 @@ int ToggleHostExitMenu() {
     if(!lock.owns_lock()) return 0;
     if (!host_owns_menu || !initialized || !overlay_context) return 0;
     // Host only toggles a deferred request when no stop call is in flight.
-    if (host_exit_menu == 3) { host_exit_menu=0; host_exit_drawn=false; return 1; }
+    if (host_exit_menu == 3) {
+        host_exit_menu=0; host_exit_drawn=false; host_exit_deferred_at=0; host_exit_discard=false;
+        return 1;
+    }
     if (choice_active || text_entry_active || host_exit_menu == 2) return 0;
     host_exit_menu = host_exit_menu == 1 ? 0 : 1;
     host_exit_drawn = false;
@@ -1031,9 +1043,15 @@ void HostExitAttemptFinished(bool terminal) {
     // Only the coordinator publishes an attempt result. A closed overlay
     // (e.g. application shutdown) is not opened by an unrelated request.
     int expected=terminal ? 3 : 2;
-    host_exit_menu.compare_exchange_strong(expected,terminal ? 2 : 3,
-                                          std::memory_order_acq_rel);
+    if (host_exit_menu.compare_exchange_strong(expected,terminal ? 2 : 3,
+                                               std::memory_order_acq_rel))
+        host_exit_deferred_at=terminal ? 0 : HostExitNow();
 }
+bool HostExitDiscardOffered() {
+    const s64 since=host_exit_deferred_at;
+    return host_exit_menu == 3 && since && HostExitNow()-since >= HostExitDiscardAfterMs;
+}
+bool HostExitDiscardRequested() { return host_exit_discard; }
 #endif
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
@@ -1146,7 +1164,7 @@ void ShutdownQuiescent() {
         notice_text.clear(); notice_until=0;
     }
     menu_open=false; r3_down=l2_down=dirty=false; requested_tab=-1;
-    host_exit_menu=0; host_exit_drawn=false;
+    host_exit_menu=0; host_exit_drawn=false; host_exit_deferred_at=0; host_exit_discard=false;
     base_scale=1.0f; last_present={}; frame_ms_avg=0.0f;
     overlay_instance=nullptr;
     initialized=false;
@@ -1258,6 +1276,11 @@ bool HandleEvent(const SDL_Event& event) {
             }
             return true;
         }
+    }
+    if (HostExitDiscardOffered() && event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+        event.gbutton.button == SDL_GAMEPAD_BUTTON_NORTH) {
+        host_exit_discard=true;
+        return true;
     }
 #endif
     if (choice_active && !menu_open) {
@@ -1536,6 +1559,12 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
             ImGui::TextUnformatted("Saida pendente");
             ImGui::TextWrapped("Conclua o salvamento ou a operacao em andamento.");
             ImGui::TextUnformatted("Menu + View  Cancelar saida");
+            if (HostExitDiscardOffered()) {
+                ImGui::Spacing();
+                ImGui::TextWrapped("O jogo nao concluiu o salvamento. Sair agora descarta so esta gravacao; "
+                                   "o ultimo salvamento completo e mantido.");
+                ImGui::TextUnformatted("Y  Sair mesmo assim");
+            }
         } else {
             ImGui::TextUnformatted("Encerrando jogo...");
             ImGui::TextWrapped("Aguarde a liberacao dos recursos.");

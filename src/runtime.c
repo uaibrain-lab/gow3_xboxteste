@@ -2,6 +2,7 @@
 #define _CRT_RAND_S
 #include "runtime.h"
 #include "guest_boundary.h"
+#include "runtime_stop.h"
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef GOW3_EMBEDDED_HOST
@@ -14,6 +15,7 @@ int runtime_guest_callback_push(Gow3GuestBoundary *boundary) {
     boundary->previous=callback_boundary;
     boundary->armed=0;
     callback_boundary=boundary;
+    runtime_stop_set_callback(boundary);
     return 1;
 }
 int runtime_guest_callback_arm(Gow3GuestBoundary *boundary) {
@@ -24,6 +26,7 @@ int runtime_guest_callback_arm(Gow3GuestBoundary *boundary) {
 void runtime_guest_callback_pop(Gow3GuestBoundary *boundary) {
     if (callback_boundary!=boundary) abort();
     boundary->armed=0;
+    runtime_stop_set_callback(boundary->previous);
     callback_boundary=boundary->previous;
 }
 int runtime_guest_callback_active(void) { return callback_boundary!=NULL; }
@@ -57,6 +60,9 @@ int runtime_guest_call_void1(void (ABI *fn)(void *),void *arg) {
 static int guest_exit_status_set, guest_exit_status_value;
 /* 0 empty, 1 publishing, 2 published. The first process exit wins. */
 static void remember_guest_exit(int status) {
+    /* Canceled waits hand the guest errors it never sees in play, and it may
+     * abort or fault on them. That is the requested exit, not a failure. */
+    if (runtime_guest_stop_requested()) return;
     int expected=0;
     if (__atomic_compare_exchange_n(&guest_exit_status_set,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
         guest_exit_status_value=status;
@@ -338,7 +344,7 @@ static ABI int guard_acquire(uint64_t *guard) {
 #ifdef GOW3_EMBEDDED_HOST
         /* This is a direct guest import, not an arbitrary host callback.
          * No host lock is held here. A guard owner may already have left
-         * via NX, so waiting for its initializer is no longer meaningful.
+         * the game, so waiting for its initializer is no longer meaningful.
          * The ABI has no cancellation result (0 means initialized and 1
          * means ownership). Leave by the nearest initialized guest
          * boundary instead of fabricating either successful result. */

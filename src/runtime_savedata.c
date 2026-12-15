@@ -77,9 +77,6 @@ static struct { int used, read_only; char host[700], meta[700], logical[700]; } 
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
-#ifdef GOW3_UWP
-static int save_io_failed; /* sticky until a new, fully released session */
-#endif
 
 /* Metadata and SaveDataMemory use CRT streams rather than guest descriptors.
  * Their buffered writes must also reach the host file before success. */
@@ -92,9 +89,6 @@ static int finish_write(FILE *f,int ok) {
 #endif
         if (fclose(f)) ok=0;
     }
-#ifdef GOW3_UWP
-    if (!ok) __atomic_store_n(&save_io_failed,1,__ATOMIC_RELEASE);
-#endif
     return ok;
 }
 
@@ -230,13 +224,10 @@ static void remove_tree(const char *path) { nftw(path,remove_entry,16,FTW_DEPTH|
 #include "runtime_save_generation.inc"
 static SaveGeneration stages[SLOTS];
 static int stage_published[SLOTS];
+static int stage_failed[SLOTS]; /* a metadata write of this mount failed */
 static int publish_slot(void *context) {
     int slot=*(int*)context;
-    /* A failed CRT metadata write may have left incomplete staged data.
-     * Do not publish it as the last valid save. */
-#ifdef GOW3_UWP
-    if(__atomic_load_n(&save_io_failed,__ATOMIC_ACQUIRE)) return 0;
-#endif
+    if(stage_failed[slot]) return 0;
     if(!save_generation_publish(&stages[slot])) return 0;
     stage_published[slot]=1;
     return 1;
@@ -322,7 +313,7 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
 #ifdef GOW3_EMBEDDED_HOST
     memset(&stages[slot],0,sizeof(stages[slot]));
-    stage_published[slot]=0;
+    stage_published[slot]=stage_failed[slot]=0;
     slots[slot].read_only=(mode&MODE_RDONLY)!=0;
     snprintf(slots[slot].logical,sizeof(slots[slot].logical),"%s",host);
     const SaveGeneration *active=&old;
@@ -412,21 +403,18 @@ static ABI int32_t save_umount(const MountPoint *point) {
     if (slot>=0) {
 #ifdef GOW3_EMBEDDED_HOST
         int error=runtime_file_unmount_save(point->data,publish_slot,&slot);
-        if(error) result=error==EBUSY ? ERR_BAD_MOUNTED : ERR_INTERNAL;
+        if(error==EBUSY) result=ERR_BAD_MOUNTED;
         else {
-            /* Only a stage that never published can be discarded here. */
-            if(stages[slot].generation[0] && !stage_published[slot])
+            /* Unmounted either way. A stage whose publication never began is
+             * discarded; one that reached its intent record stays on disk,
+             * where only the marker decides whether it is the save. */
+            if(stages[slot].generation[0] && !stage_published[slot] && !stages[slot].sealed)
                 remove_tree(stages[slot].generation);
-            /* Publication already completed, or the clean stage was
-             * discarded. Do not expose this now-unmounted slot again.
-             * A failed writer close retains the stage record and fails
-             * session teardown, without undoing a committed generation. */
+            if(error) fprintf(stderr,"Runtime: save data at %s was not committed; the previous version is kept\n",point->data);
             slots[slot].used=0;
-            if(save_writer_unlock(&stages[slot])) {
-                memset(&stages[slot],0,sizeof(stages[slot]));
-                stage_published[slot]=0;
-                result=0;
-            } else result=ERR_INTERNAL;
+            result=save_writer_unlock(&stages[slot]) && !error ? 0 : ERR_INTERNAL;
+            memset(&stages[slot],0,sizeof(stages[slot]));
+            stage_published[slot]=stage_failed[slot]=0;
         }
 #else
         runtime_file_unmount(point->data);
@@ -459,6 +447,9 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const 
     if(runtime_file_mark_save_dirty(point->data)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
 #endif
     int ok=write_param(slots[slot].meta,&p);
+#ifdef GOW3_EMBEDDED_HOST
+    if(!ok) stage_failed[slot]=1;
+#endif
     pthread_mutex_unlock(&lock);
     return ok ? 0 : ERR_INTERNAL;
 bad:
@@ -480,6 +471,9 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
 #endif
         char path[700]; snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
         r=replace_save_file(path,icon->buffer,(size_t)icon->data_size) ? 0 : ERR_INTERNAL;
+#ifdef GOW3_EMBEDDED_HOST
+        if(r) stage_failed[slot]=1;
+#endif
     }
     pthread_mutex_unlock(&lock);
     return r;
@@ -664,12 +658,7 @@ static int32_t memory_setup_impl(int32_t user, uint64_t size, const Param *param
     }
     if (!r && param && !write_param(dir,param)) r=ERR_INTERNAL;
     if (!r) memory_size=size;
-    else {
-        memory_size=0;
-#ifdef GOW3_UWP
-        __atomic_store_n(&save_io_failed,1,__ATOMIC_RELEASE);
-#endif
-    }
+    else memory_size=0;
     pthread_mutex_unlock(&lock);
     if (!r) printf("Runtime: save data memory ready (%llu bytes)\n",(unsigned long long)size);
     return r;
@@ -730,21 +719,13 @@ static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t
  * succeeds. No save directory is removed, truncated, or recreated here. */
 int runtime_savedata_shutdown_quiescent(void) {
     pthread_mutex_lock(&lock);
-    if (__atomic_load_n(&save_io_failed,__ATOMIC_ACQUIRE)
 #ifdef GOW3_EMBEDDED_HOST
-        || save_writer_close_failed || save_writer_uncertain
-#endif
-    ) {
-        pthread_mutex_unlock(&lock);
-        return 0;
-    }
-#ifdef GOW3_EMBEDDED_HOST
-    /* Close every catalog owner before clearing any session records.
-     * Retain the failed stage and never retry the ambiguous handle. */
-    for(int i=0;i<SLOTS;++i) if(!save_writer_unlock(&stages[i])) {
-        pthread_mutex_unlock(&lock);
-        return 0;
-    }
+    /* A catalog handle that could not be closed stays leaked: its value is
+     * never used again, and the file system still refuses a second writer of
+     * that save. It is no reason to keep the player out of the library. */
+    for(int i=0;i<SLOTS;++i) (void)save_writer_unlock(&stages[i]);
+    save_writer_close_failed=0;
+    save_writer_uncertain=NULL;
 #endif
     for (int i=0;i<SLOTS;++i) if (slots[i].used) {
         char point[32];
@@ -757,6 +738,7 @@ int runtime_savedata_shutdown_quiescent(void) {
      * Its explicit pending record permits safe recovery on next mount. */
     memset(stages,0,sizeof(stages));
     memset(stage_published,0,sizeof(stage_published));
+    memset(stage_failed,0,sizeof(stage_failed));
 #endif
     memset(memory_path,0,sizeof(memory_path));
     memory_size=0;

@@ -28,6 +28,10 @@ bool UseHostMenu();
 int ToggleHostExitMenu();
 int HostExitMenuState();
 void HostExitAttemptFinished(bool terminal);
+/// The deferral has lasted long enough to offer leaving the unfinished save behind.
+bool HostExitDiscardOffered();
+/// The player accepted that offer.
+bool HostExitDiscardRequested();
 #endif
 #ifdef GOW3_EMBEDDED_HOST
 /// After all GPU submissions and dialog producers stop; before Vulkan device destruction.

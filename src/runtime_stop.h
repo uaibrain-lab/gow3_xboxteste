@@ -1,26 +1,53 @@
 #ifndef GOW3_RUNTIME_STOP_H
 #define GOW3_RUNTIME_STOP_H
 #include <stddef.h>
+#include <stdint.h>
 #ifdef GOW3_EMBEDDED_HOST
+#include "guest_boundary.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Save admission. A lease spans one host mutation, or a dirty save mount
+ * from its first write until the guest's unmount commits or discards it. */
 int runtime_stop_begin_mutation(void);
 void runtime_stop_end_mutation(void);
+
+/* Executable memory that holds guest code (image segments, import traps, ISA
+ * and hook stubs). Every other address is host code. */
 int runtime_stop_register_exec(void *base,size_t size);
-void runtime_stop_publish_code(void);
-int runtime_stop_note_dynamic_exec(void);
-int runtime_stop_exec_revoked(void);
-/* Coordinator only; freeze the VMA/pager while publishing executable ranges. */
-void runtime_memory_stop_lock(void);
-void runtime_memory_stop_unlock(void);
-int runtime_memory_collect_exec_locked(int (*append)(void*,size_t));
+
+/* One record per native thread that can run guest code. Each field is written
+ * by the owning thread only; the coordinator reads them while that thread is
+ * paused inside guest code, where they cannot change. */
+typedef struct RuntimeStopThread {
+    void *native;                        /* owned handle, closed by leave */
+    uintptr_t stack_low,stack_high;
+    Gow3GuestBoundary *volatile callback; /* innermost host->guest callback */
+    unsigned long long *volatile entry;   /* armed native entry, or NULL */
+    struct RuntimeStopThread *next;
+    int registered;
+} RuntimeStopThread;
+/* Both on the owning thread. Leave only outside every guest frame. */
+int runtime_stop_thread_enter(RuntimeStopThread *record);
+void runtime_stop_thread_leave(void);
+/* Arms (or clears with NULL) the calling thread's native entry boundary. */
+void runtime_stop_set_entry(unsigned long long *jump);
+void runtime_stop_set_callback(Gow3GuestBoundary *boundary);
+
+/* Terminal stop. Idempotent; the caller repeats it until it returns 1:
+ * 0 = deferred by an unfinished save (nothing was published), or published
+ * and some thread has not left guest execution yet
+ * (runtime_guest_stop_requested() tells the two apart). */
 int runtime_stop_request_terminal(void);
-int runtime_stop_handle_execute_fault(void *exception_info);
-/* Caller proves native instruction provenance; validates and redirects only. */
+/* The player chose to leave an unfinished save behind. The last committed
+ * generation stays authoritative; the private stage is never published. */
+int runtime_stop_request_discard(void);
+/* Makes every thread that is executing guest code return through its own
+ * nearest boundary. 1 when no thread is inside a guest entry or callback. */
+int runtime_stop_evict_guest(unsigned budget_ms);
+/* Synchronous guest fault: redirects the faulting thread (exception handler). */
 int runtime_stop_prepare_boundary_redirect(void *exception_info);
 int runtime_stop_reset_quiescent(void);
-unsigned long long *gow3_probe_main_boundary(void);
 #ifdef __cplusplus
 }
 #endif

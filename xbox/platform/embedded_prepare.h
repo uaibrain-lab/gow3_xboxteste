@@ -47,7 +47,10 @@ int gow3_uwp_restore_boot_environment_quiescent(void);
  * return means worker returned, not that guest threads or GPU are released.
  * Do not dispatch from the library before complete teardown/reset is available. */
 int gow3_uwp_run_prepared_plan(Gow3BootPlan *plan,int *loader_status);
-/* Requests cancellation of cooperative guest waits. Does not force termination. */
+/* Requests a terminal stop and moves guest threads out of guest code. Call it
+ * repeatedly, off the UI thread, until it returns 1 (every thread has left the
+ * game) or the loader worker has returned. 0 also means an unfinished save
+ * still defers the exit; then nothing was published and play continues. */
 int gow3_uwp_request_guest_stop(void);
 /* The release coordinator reports the first unfinished real resource stage.
  * Requires main worker joined, no external HLE/host callbacks or diagnostic

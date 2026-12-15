@@ -5,6 +5,7 @@
 typedef struct {
     char data[700],meta[700],marker[700],generation[700],id[32];
     HANDLE writer;
+    int sealed; /* publish.intent was written */
 } SaveGeneration;
 
 static int save_join(char *out,size_t cap,const char *a,const char *b) {
@@ -68,7 +69,7 @@ static int save_writer_close_failed;
 static HANDLE save_writer_uncertain;
 static int save_writer_close(HANDLE h) {
     if(!h) return 1;
-    if(save_writer_close_failed) return 0;
+    if(save_writer_close_failed) return 0; /* see save_writer_lock */
     if(CloseHandle(h)) return 1;
     save_writer_uncertain=h;
     save_writer_close_failed=1;
@@ -184,6 +185,41 @@ static int save_copy_tree(const char *source,const char *dest,unsigned depth) {
     FindClose(find);
     return ok;
 }
+/* Reads a generation id record; 0 when absent or malformed. */
+static int save_read_id(const char *generation,const char *file,char id[32]) {
+    char path[700];
+    if(!save_join(path,sizeof(path),generation,file)) return 0;
+    FILE *f=fopen(path,"rb");
+    if(!f) return 0;
+    memset(id,0,32);
+    size_t n=fread(id,1,31,f);
+    int ok=!ferror(f) && fgetc(f)==EOF;
+    if(fclose(f)) ok=0;
+    return ok && n==19 && !id[19] && save_generation_id(id);
+}
+/* Every save adds a full copy, so superseded generations must go or the app's
+ * storage fills up. The caller holds the exclusive writer and has resolved and
+ * verified `current` from the marker. Kept: current and the version it was
+ * cloned from. Removed: generations that completed publication (intent record)
+ * and are neither, plus nothing at all while current has no parent record. */
+static void save_prune_superseded(const char *parent,const SaveGeneration *current) {
+    char previous[32],pattern[700];
+    if(!current->generation[0] || !save_read_id(current->generation,"parent.id",previous) ||
+       !save_join(pattern,sizeof(pattern),parent,"g-*")) return;
+    WIN32_FIND_DATAA entry;
+    HANDLE find=FindFirstFileA(pattern,&entry);
+    if(find==INVALID_HANDLE_VALUE) return;
+    do {
+        char gen[700],id[32];
+        if(!save_generation_id(entry.cFileName) || !_stricmp(entry.cFileName,current->id) ||
+           !_stricmp(entry.cFileName,previous) || !(entry.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ||
+           (entry.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) ||
+           !save_join(gen,sizeof(gen),parent,entry.cFileName) ||
+           !save_read_id(gen,"publish.intent",id) || _stricmp(id,entry.cFileName)) continue;
+        if(compat_remove_tree(gen)) fprintf(stderr,"Save retention: could not remove %s\n",entry.cFileName);
+    } while(FindNextFileA(find,&entry));
+    FindClose(find);
+}
 static int save_generation_prepare(const char *base,const char *name,const SaveGeneration *old,int exists,SaveGeneration *stage) {
     static unsigned serial;
     if(save_writer_close_failed) return 0;
@@ -200,6 +236,7 @@ static int save_generation_prepare(const char *base,const char *name,const SaveG
     if(status!=exists || strcmp(latest.id,old->id) ||
        (exists && strcmp(latest.data,old->data))) goto rejected;
     save_cleanup_pending(parent,latest.id);
+    if(status==1) save_prune_superseded(parent,&latest);
     int created=0;
     for(unsigned attempt=0;attempt<32;++attempt) {
         snprintf(stage->id,sizeof(stage->id),"g-%08lx-%08x",(unsigned long)GetCurrentProcessId(),++serial);
@@ -208,9 +245,11 @@ static int save_generation_prepare(const char *base,const char *name,const SaveG
         if(errno!=EEXIST) goto rejected;
     }
     if(!created) goto rejected;
-    char pending[700];
+    char pending[700],lineage[700];
     int ok=save_join(pending,sizeof(pending),stage->generation,"stage.pending") &&
            replace_save_file(pending,stage->id,strlen(stage->id)) &&
+           (!latest.generation[0] || (save_join(lineage,sizeof(lineage),stage->generation,"parent.id") &&
+                                      replace_save_file(lineage,latest.id,strlen(latest.id)))) &&
            save_join(stage->data,sizeof(stage->data),stage->generation,"data") &&
            save_join(stage->meta,sizeof(stage->meta),stage->generation,"meta");
     if(ok && exists) {
@@ -231,12 +270,13 @@ rejected:
     if(save_writer_unlock(stage)) stage->generation[0]=0;
     return 0;
 }
-static int save_generation_publish(const SaveGeneration *stage) {
+static int save_generation_publish(SaveGeneration *stage) {
     char intent[700];
     /* Seal before publishing. After this point even a crash with an
      * uncertain marker replacement must retain this generation. */
     return !save_writer_close_failed && stage->writer && stage->generation[0] && save_generation_id(stage->id) &&
            save_join(intent,sizeof(intent),stage->generation,"publish.intent") &&
+           (stage->sealed=1) &&
            replace_save_file(intent,stage->id,strlen(stage->id)) &&
            replace_save_file(stage->marker,stage->id,strlen(stage->id));
 }

@@ -4,7 +4,6 @@ option(GOW3_BUILD_GRAPHICS "Build the existing renderer for UWP" OFF)
 option(GOW3_LINK_RENDERER "Connect the existing renderer to the UWP loader" ON)
 option(GOW3_EMBEDDED_HOST "Build an engine for an existing UWP host" OFF)
 option(GOW3_EMBEDDED_DLL "Isolate the embedded engine's native symbols in a packaged DLL" OFF)
-option(GOW3_EXPERIMENTAL_NX_STOP "Enable unvalidated guest execute-fault stop candidate" OFF)
 option(GOW3_LINK_ONLY_VALIDATION "Compile/link actual embedded DLL without deployment assets" OFF)
 if(GOW3_LINK_ONLY_VALIDATION AND NOT GOW3_EMBEDDED_DLL)
   message(FATAL_ERROR "Link-only validation requires the embedded DLL")
@@ -50,9 +49,6 @@ if(GOW3_EMBEDDED_HOST)
   add_library(gow3::embedded ALIAS gow3_uwp)
   target_compile_definitions(gow3_uwp PRIVATE GOW3_EMBEDDED_HOST)
   target_sources(gow3_uwp PRIVATE "${GOW3_ROOT}/src/runtime_stop.c")
-  if(GOW3_EXPERIMENTAL_NX_STOP)
-    target_compile_definitions(gow3_uwp PRIVATE GOW3_EXPERIMENTAL_NX_STOP)
-  endif()
   # The host owns its executable, manifest, CoreWindow and linker settings.
   # It must meet the original guest address/stack contract before boot.
   set_property(TARGET gow3_uwp PROPERTY GOW3_EMBEDDED_HEADERS "${CMAKE_CURRENT_LIST_DIR}/platform/embedded_prepare.h")
@@ -71,16 +67,28 @@ else()
   target_link_directories(gow3_uwp BEFORE PRIVATE "$ENV{VCToolsInstallDir}/lib/x64/store")
 endif()
 target_link_libraries(gow3_uwp PRIVATE WindowsApp "${GOW3_PTHREAD}/lib/libwinpthread.dll.a")
-# Narrow engineering test: the same NX stop and Win64 recovery implementation,
-# synthetic guest code only; no game, renderer, package or Xbox required.
+# Engineering tests of the production embedded modules with synthetic guest
+# code: no game, renderer, package or Xbox required. tests/run_embedded_win.sh
+# runs the same sources under Wine.
 if(GOW3_EMBEDDED_HOST)
-  add_executable(gow3-nx-stop-test EXCLUDE_FROM_ALL
-    "${GOW3_ROOT}/tests/test_nx_stop_win.c" "${GOW3_ROOT}/src/runtime_stop.c"
-    "${GOW3_ROOT}/src/compat_win.c" platform/runtime_compat.c)
-  target_include_directories(gow3-nx-stop-test PRIVATE "${GOW3_ROOT}/src" platform platform/compat "${GOW3_PTHREAD}/include")
-  target_compile_definitions(gow3-nx-stop-test PRIVATE GOW3_UWP GOW3_EMBEDDED_HOST GOW3_EXPERIMENTAL_NX_STOP NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _TIMESPEC_DEFINED)
-  target_compile_options(gow3-nx-stop-test PRIVATE /clang:-masm=att)
-  target_link_libraries(gow3-nx-stop-test PRIVATE WindowsApp bcrypt "${GOW3_PTHREAD}/lib/libwinpthread.dll.a")
+  function(gow3_embedded_test name)
+    cmake_parse_arguments(T "" "" "SOURCES;DEFINITIONS" ${ARGN})
+    add_executable(${name} EXCLUDE_FROM_ALL ${T_SOURCES})
+    target_include_directories(${name} PRIVATE "${GOW3_ROOT}" "${GOW3_ROOT}/src" "${GOW3_ROOT}/tests" platform platform/compat "${GOW3_PTHREAD}/include")
+    target_compile_definitions(${name} PRIVATE GOW3_EMBEDDED_HOST NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _TIMESPEC_DEFINED ${T_DEFINITIONS})
+    target_compile_options(${name} PRIVATE /clang:-masm=att /clang:-Wno-deprecated-non-prototype)
+    # Guest stacks must lie below 1 TiB; the executable decides that.
+    target_link_options(${name} PRIVATE /HIGHENTROPYVA:NO)
+    target_link_libraries(${name} PRIVATE WindowsApp bcrypt "${GOW3_PTHREAD}/lib/libwinpthread.dll.a")
+  endfunction()
+  set(S "${GOW3_ROOT}/src")
+  gow3_embedded_test(gow3-stop-evict-test DEFINITIONS GOW3_STOP_STANDALONE_TEST
+    SOURCES "${GOW3_ROOT}/tests/test_stop_evict_win.c" "${S}/runtime_stop.c" "${S}/compat_win.c")
+  gow3_embedded_test(gow3-session-cycle-test DEFINITIONS GOW3_UWP
+    SOURCES "${GOW3_ROOT}/tests/test_session_cycle_win.c" "${S}/runtime.c" "${S}/runtime_thread.c" "${S}/runtime_mutex.c"
+            "${S}/runtime_rwlock.c" "${S}/runtime_sema.c" "${S}/runtime_kernel.c" "${S}/runtime_stop.c" "${S}/compat_win.c" platform/runtime_compat.c)
+  gow3_embedded_test(gow3-save-transactions-test DEFINITIONS GOW3_UWP
+    SOURCES "${GOW3_ROOT}/tests/test_save_transactions_win.c" "${S}/runtime_file.c" "${S}/runtime_stop.c" "${S}/compat_win.c" platform/runtime_compat.c)
   add_executable(gow3-sema-embedded-test EXCLUDE_FROM_ALL
     "${GOW3_ROOT}/tests/test_sema_embedded_win.c" "${GOW3_ROOT}/src/runtime_sema.c")
   target_include_directories(gow3-sema-embedded-test PRIVATE "${GOW3_ROOT}/src" platform platform/compat "${GOW3_PTHREAD}/include")

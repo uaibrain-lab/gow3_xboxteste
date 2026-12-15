@@ -787,6 +787,8 @@ extern "C" int gow3_uwp_restore_boot_environment_quiescent() {
 #ifdef GOW3_EMBEDDED_HOST
 extern "C" int runtime_request_guest_stop(void);
 extern "C" int runtime_stop_request_terminal(void);
+extern "C" int runtime_stop_request_discard(void);
+extern "C" int spartanportgpu_host_exit_discard_requested(void);
 extern "C" int runtime_guest_stop_requested(void);
 extern "C" int runtime_guest_exit_status(int* status);
 extern "C" void runtime_guest_stop_clear_quiescent(void);
@@ -831,8 +833,7 @@ extern "C" int gow3_uwp_host_exit_menu_state(void) {
     /* A guest worker can fail while the main entry is still spinning.
      * Reuse the coordinator's existing stop-request polling path; no
      * terminal operations on the faulting thread or the presenter. */
-    int status=0;
-    if(runtime_guest_exit_status(&status) && runtime_guest_stop_requested()) return 2;
+    if(runtime_guest_stop_requested()) return 2;
     return spartanportgpu_host_exit_menu_state();
 }
 
@@ -882,15 +883,34 @@ extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status)
     }
 }
 extern "C" int gow3_uwp_request_guest_stop() {
-    std::lock_guard<std::mutex> guard(embedded_run_mutex);
-    if(embedded_run_state==EmbeddedRunState::Idle ||
-       embedded_run_state==EmbeddedRunState::ReleasePending ||
-       embedded_run_state==EmbeddedRunState::ReleasedTerminal ||
-       embedded_run_state==EmbeddedRunState::RearmPending) return 0;
-    const int accepted=runtime_stop_request_terminal();
-    // A partial NX arm is terminal even if its return value is false.
-    // Only a wholly reversible deferral may restore gameplay input.
-    spartanportgpu_host_exit_attempt_finished(accepted || runtime_guest_stop_requested());
+    // Excludes release and rearm, but not the loader thread: it needs the run
+    // mutex to report its return while this call is still evicting others.
+    std::unique_lock<std::mutex> lifecycle(embedded_release_mutex,std::try_to_lock);
+    if(!lifecycle.owns_lock()) return 0;
+    {
+        std::lock_guard<std::mutex> guard(embedded_run_mutex);
+        if(embedded_run_state==EmbeddedRunState::Idle ||
+           embedded_run_state==EmbeddedRunState::ReleasePending ||
+           embedded_run_state==EmbeddedRunState::ReleasedTerminal ||
+           embedded_run_state==EmbeddedRunState::RearmPending) return 0;
+    }
+    const bool first=!runtime_guest_stop_requested();
+    const int accepted=spartanportgpu_host_exit_discard_requested() ? runtime_stop_request_discard()
+                                                                   : runtime_stop_request_terminal();
+    const bool terminal=accepted || runtime_guest_stop_requested();
+    // Only a deferral that published nothing may restore gameplay input.
+    spartanportgpu_host_exit_attempt_finished(terminal);
+    // The host repeats this call until every thread has left the game. Name
+    // what each remaining one waits for, once, if that takes unusually long.
+    static std::chrono::steady_clock::time_point since;
+    static bool reported=false;
+    const auto now=std::chrono::steady_clock::now();
+    if(terminal && first) { since=now; reported=false; }
+    if(!accepted && terminal && !reported && now-since>std::chrono::seconds(3)) {
+        reported=true;
+        std::puts("GoW3 stop: threads still inside the game after 3 s");
+        runtime_wait_report();
+    }
     return accepted;
 }
 

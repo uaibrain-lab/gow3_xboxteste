@@ -55,6 +55,11 @@ bool WindowSDL::PollEvents() {
         SpartanOverlay::HandleEvent(event);
     }
     if(changed&4) send(4,SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+#ifdef GOW3_EMBEDDED_HOST
+    // The pending-exit notice is nonmodal: the game keeps its input.
+    if(SpartanOverlay::HostExitDiscardOffered() && !SpartanOverlay::CapturesInput() && (changed&0x1000))
+        send(0x1000,SDL_GAMEPAD_BUTTON_NORTH);
+#endif
     if(SpartanOverlay::CapturesInput()) {
         struct Mapping {uint32_t guest;Uint8 host;};
         constexpr Mapping map[]={

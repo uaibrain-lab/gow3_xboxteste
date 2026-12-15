@@ -3,6 +3,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Gaming.Input.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 
 static void Apartment() {
@@ -46,8 +47,14 @@ extern "C" int gow3_uwp_gamepad(uint32_t* buttons,uint8_t axes[6]) {
     const int connected=ReadGamepad(buttons,axes);
 #ifdef GOW3_EMBEDDED_HOST
     // Reserve the host chord; retain the native View pause on single press.
+    // Once seen, both buttons stay hidden until both are released: letting go
+    // of one first must not reach the game as a press of the other.
     constexpr uint32_t chord=0x80000008u;
-    if (connected && (*buttons&chord)==chord) *buttons &= ~chord;
+    static std::atomic<bool> latched{false};
+    const uint32_t held=connected ? *buttons&chord : 0;
+    if (held==chord) latched=true;
+    else if (!held) latched=false;
+    if (latched) *buttons &= ~chord;
 #endif
     return connected;
 }

@@ -76,11 +76,14 @@ void runtime_thread_close_guest_admission(void);
 #ifdef GOW3_EMBEDDED_HOST
 /* Cooperative stop, not thread termination. Cleanup/unlock remain legal. */
 int runtime_request_guest_stop(void);
-/* Atomic flag only: usable inside the terminal VM snapshot barrier. */
+/* Atomic flag only: usable from an exception handler. */
 void runtime_guest_stop_publish(void);
 void runtime_guest_fault_publish(int status);
 int runtime_memory_fault_boundary_safe(void);
 int runtime_guest_stop_requested(void);
+/* A guest import met a state the runtime does not implement. The embedded
+ * game ends with this status; the host application keeps running. */
+#define RUNTIME_GUEST_FATAL(status) runtime_guest_process_exit(status)
 /* Only direct guest leaf imports, after all native wait/lock scopes end.
  * Returns if stop is not terminal or this thread has no proven boundary. */
 void runtime_guest_stop_poll_safe(void);
@@ -90,7 +93,6 @@ __attribute__((noreturn)) void runtime_guest_process_exit(int status);
 void gow3_probe_exit_main(int status);
 /* Explicit exit of a guest-created thread; returns only outside its armed entry boundary. */
 void runtime_thread_exit_guest_current(void *value);
-unsigned long long *runtime_thread_entry_boundary(void);
 /* First explicit guest process exit status, recorded until successful rearm. */
 int runtime_guest_exit_status(int *status);
 void runtime_guest_stop_clear_quiescent(void);
@@ -141,6 +143,9 @@ int runtime_audio_shutdown_quiescent(void);
  * then clear save mounts. Zero means teardown is not clean. */
 int runtime_file_shutdown_quiescent(void);
 int runtime_savedata_shutdown_quiescent(void);
+#endif
+#ifndef RUNTIME_GUEST_FATAL
+#define RUNTIME_GUEST_FATAL(status) exit(status)
 #endif
 /* Counts a guest sched_yield (zero_sleep 0) or a zero-length sleep (1) for the report (#209). */
 void runtime_thread_count_yield(int zero_sleep);

@@ -481,7 +481,7 @@ static void drop_range(uintptr_t start, uintptr_t end) {
 static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t alignment,
                      int kind, int type, uint64_t phys) {
     #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked() || runtime_guest_stop_requested()) return INVALID;
+    if(runtime_guest_stop_requested()) return INVALID;
     #endif
     uintptr_t address=(uintptr_t)*inout;
     if (flags & MAP_FIXED_FLAG) {
@@ -623,9 +623,6 @@ static ABI int32_t direct_unmap(void *address, uint64_t size) {
     const uintptr_t end=start+align_up(size,PAGE);
     pthread_mutex_lock(&vma_transaction);
     write_lock();
-#ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked()) { write_unlock(); pthread_mutex_unlock(&vma_transaction); return INVALID; }
-#endif
     /* Early unmap drains the renderer while its old mappings are still
      * accessible. Record exactly the mapped intersections, not holes.
      * No guest VMA writer can change them until commit/rollback. */
@@ -654,10 +651,6 @@ static ABI int32_t direct_unmap(void *address, uint64_t size) {
     for(size_t i=0;i<count;++i) unmap(ranges[i].address,ranges[i].size);
     write_lock();
     int32_t result;
-#ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked()) result=INVALID;
-    else
-#endif
     result=unmap_locked(start,size,0);
     write_unlock();
     /* Failed VM transaction kept its original VMA ownership. Re-register
@@ -672,9 +665,6 @@ static int32_t direct_release_transaction(uint64_t start, uint64_t size) {
     if (start % PAGE || size % PAGE) return INVALID;
     if (!size) return 0;
     write_lock();
-    #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked()) { write_unlock(); return INVALID; }
-    #endif
     if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
     /* Releasing the middle of a physical block requires an additional
      * record. Reject before touching mappings if no slot is available. */
@@ -730,7 +720,7 @@ static int32_t direct_release_transaction(uint64_t start, uint64_t size) {
     }
     int rejected=0;
 #ifdef GOW3_EMBEDDED_HOST
-    rejected=runtime_stop_exec_revoked() || runtime_guest_stop_requested();
+    rejected=runtime_guest_stop_requested();
 #endif
     if(rejected || uwp_unmap_physical(start,size)) {
         write_unlock();
@@ -841,7 +831,7 @@ static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_
 }
 static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type) {
 #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked() || runtime_guest_stop_requested()) return INVALID;
+    if(runtime_guest_stop_requested()) return INVALID;
 #endif
     if(!size || start<USER_MIN || start>=USER_MAX || size>USER_MAX-start)
         return INVALID;
@@ -922,9 +912,6 @@ static int32_t batch_map2_transaction(BatchEntry *entries, int count, int *proce
     if (!entries || count<0) return INVALID;
     int32_t result=0; int done=0;
     write_lock();
-#ifdef GOW3_EMBEDDED_HOST
-    if(runtime_stop_exec_revoked()) { write_unlock(); if(processed) *processed=0; return INVALID; }
-#endif
     for (; done<count; ++done) {
         BatchEntry *e=&entries[done];
         switch (e->operation) {
@@ -1006,10 +993,6 @@ int runtime_memory_reset_low_cursor_quiescent(void) {
 }
 #endif
 void *runtime_low_map(size_t size, int prot) {
-#ifdef GOW3_EMBEDDED_HOST
-    /* Low executable allocations outside loader-protect are not VMA-backed. */
-    if((prot&PROT_EXEC) && !runtime_stop_note_dynamic_exec()) return NULL;
-#endif
     if (!size || size>USER_MIN-LOW_MIN || size>SIZE_MAX-(PAGE-1)) return NULL;
     size=align_up(size,PAGE);
     write_lock();
@@ -1342,31 +1325,6 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
 /* A pager failure may occur in an HLE memory operation with an outer
  * recursive lock. Never abandon that operation by jumping to guest entry. */
 int runtime_memory_fault_boundary_safe(void) { return !exclusive_depth && !shared_depth && !uwp_commit_owned; }
-void runtime_memory_stop_lock(void) { write_lock(); }
-void runtime_memory_stop_unlock(void) { write_unlock(); }
-int runtime_memory_collect_exec_locked(int (*append)(void*,size_t)) {
-    if(!exclusive_depth || !append) return 0;
-    /* Logical VMA permissions plus actual UWP subpage permissions. The
-     * latter cover partial protect/carve failures and W^X transitions. */
-    for(size_t i=0;i<vma_count;++i) {
-        Vma *v=&vmas[i];
-        if(v->kind!=KIND_RESERVED && (v->prot&4) &&
-           !append((void*)v->start,v->end-v->start)) return 0;
-    }
-    uintptr_t begin=0,end=0;
-    for(size_t i=0;i<uwp_count;++i) {
-        UwpPage *p=&uwp_pages[i];
-        if(!p->mapped) continue;
-        for(unsigned j=0;j<4;++j) {
-            if(!(p->protection[j]&PROT_EXEC)) continue;
-            uintptr_t at=p->address+j*4096;
-            if(end==at && begin) { end+=4096; continue; }
-            if(begin && !append((void*)begin,end-begin)) return 0;
-            begin=at; end=at+4096;
-        }
-    }
-    return !begin || append((void*)begin,end-begin);
-}
 #endif
 /* GPU page tracking: restrict host access, never beyond the guest's own protection. */
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {

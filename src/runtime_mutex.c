@@ -194,10 +194,17 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
 #endif
     *out = mutex; ++created; return 0;
 }
+#ifdef GOW3_EMBEDDED_HOST
+/* These imports are called by the guest only, and their bookkeeping is done:
+ * leave the game here instead of handing it an error it never sees in play.
+ * A loop that lives inside an import would otherwise rarely be caught with its
+ * instruction pointer in guest code. Returns when no boundary is armed. */
+static int canceled_wait(int e) { runtime_guest_stop_poll_safe(); return e; }
+#endif
 /* Waits that block are noted for the thread report; the owner is the thread that got the lock last. */
 static int lock_noting(GuestMutex *m, const struct timespec *end, uintptr_t caller) {
 #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_guest_stop_requested()) return ECANCELED;
+    if(runtime_guest_stop_requested()) return canceled_wait(ECANCELED);
     int prepare=held_prepare(m);
     if (prepare) return prepare;
 #endif
@@ -219,6 +226,7 @@ static int lock_noting(GuestMutex *m, const struct timespec *end, uintptr_t call
     }
 #ifdef GOW3_EMBEDDED_HOST
     held_finish(m,!e);
+    if (e==ECANCELED) return canceled_wait(e);
 #else
     if (!e) m->owner = runtime_thread_self();
 #endif
@@ -250,7 +258,7 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
 #ifdef GOW3_EMBEDDED_HOST
-    if(runtime_guest_stop_requested()) return orbis_error(ECANCELED);
+    if(runtime_guest_stop_requested()) return orbis_error(canceled_wait(ECANCELED));
 #endif
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
@@ -386,6 +394,11 @@ static int cond_wait_noting(GuestCond *c, GuestMutex *m, const struct timespec *
 #endif
     __atomic_store_n(&m->owner,runtime_thread_self(),__ATOMIC_RELEASE);
     runtime_wait_end();
+#ifdef GOW3_EMBEDDED_HOST
+    /* Leaves holding the mutex, as the wait contract says; the thread's owner
+     * releases everything it still holds. */
+    if (e==ECANCELED) return canceled_wait(e);
+#endif
     return e;
 }
 static int32_t ensure_cond(GuestCond **cond) {

@@ -1,0 +1,26 @@
+#!/bin/bash
+# Cross-compiles the embedded-host module tests with clang + MinGW-w64 and runs
+# them under Wine. The same sources run natively in .github/workflows/g0-dll-link.yml.
+# Needs: clang, mingw-w64, wine64. Usage: tests/run_embedded_win.sh [output dir]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=$(realpath -m "${1:-build/embedded-win-tests}"); mkdir -p "$out"
+cc=(clang --target=x86_64-w64-mingw32 -std=gnu11 -O2 -Wall -Wno-unused-function -Wno-macro-redefined -static
+    -DGOW3_EMBEDDED_HOST -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A00000C -Isrc)
+full=(-DGOW3_UWP -D_MODE_T_ -Itests/win_compat -Ixbox/platform -Ixbox/platform/compat)
+run() { # a minimal environment: Wine aborts on some inherited variables
+    echo "== $1"; (cd "$out" && env -i HOME="$HOME" PATH=/usr/bin:/bin WINEDEBUG=-all timeout 300 wine "./$1.exe" | tr -d '\r')
+}
+"${cc[@]}" -DGOW3_STOP_STANDALONE_TEST -DTHREADS="${THREADS:-16}" -DSESSIONS="${SESSIONS:-20}" -Itests \
+    src/runtime_stop.c src/compat_win.c tests/test_stop_evict_win.c -o "$out/stop-evict.exe"
+run stop-evict
+"${cc[@]}" "${full[@]}" tests/test_save_transactions_win.c src/runtime_file.c src/runtime_stop.c src/compat_win.c \
+    xbox/platform/runtime_compat.c -o "$out/save-transactions.exe" -lbcrypt -lpthread
+run save-transactions
+"${cc[@]}" "${full[@]}" -masm=att -I. -Itests -Wno-deprecated-non-prototype -Wl,--disable-high-entropy-va -DSESSIONS="${SESSIONS:-20}" \
+    tests/test_session_cycle_win.c src/runtime.c src/runtime_thread.c src/runtime_mutex.c src/runtime_rwlock.c src/runtime_sema.c \
+    src/runtime_kernel.c src/runtime_stop.c src/compat_win.c xbox/platform/runtime_compat.c -o "$out/session-cycle.exe" -lbcrypt -lpthread
+run session-cycle
+"${cc[@]}" "${full[@]}" -DGOW3_SEMA_TEST_CLOSE_EVENT tests/test_sema_embedded_win.c src/runtime_sema.c src/compat_win.c \
+    xbox/platform/runtime_compat.c -o "$out/sema.exe" -lbcrypt -lpthread
+run sema

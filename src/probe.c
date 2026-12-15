@@ -62,7 +62,7 @@ static _Thread_local spartanport_jmp_buf *bootstrap_recovery;
  * on the dedicated native loader thread can return through this boundary. */
 static _Thread_local spartanport_jmp_buf *main_exit_recovery;
 static _Thread_local int main_exit_status;
-/* Immutable exact native image segments. Unlike the NX registry this
+/* Immutable exact native image segments. Unlike the stop registry this
  * inventory is never expanded by the stop coordinator. Deliberately
  * exclude dynamic code and generated hooks from fault recovery. */
 static struct { uintptr_t start,end; } native_fault_ranges[64];
@@ -74,21 +74,25 @@ static int native_fault_pc(uintptr_t pc) {
         if(pc>=native_fault_ranges[i].start && pc<native_fault_ranges[i].end) return 1;
     return 0;
 }
-/* Contain only known synchronous failures in exact original image
- * instructions. Arbitrary access violations, stack overflow and corruption
- * are not proof that host resources or the recovery stack remain valid. */
+/* Contain synchronous failures of exact original image instructions. The
+ * faulting thread holds no host resource there, and the redirect validates
+ * its stack range and the boundary it returns to. Stack overflow and faults
+ * in host code are never contained. */
 static int native_fault_redirect(EXCEPTION_POINTERS *info,int status) {
     if(!native_fault_pc((uintptr_t)info->ContextRecord->Rip) ||
        !runtime_stop_prepare_boundary_redirect(info)) return 0;
     runtime_guest_fault_publish(status);
     return 1;
 }
-unsigned long long *gow3_probe_main_boundary(void) {
-    return main_exit_recovery ? *main_exit_recovery : NULL;
+static void set_main_boundary(spartanport_jmp_buf *jump) {
+    main_exit_recovery=jump;
+    runtime_stop_set_entry(jump ? *jump : NULL);
 }
 void gow3_probe_exit_main(int status) {
     if (!main_exit_recovery) return;
-    main_exit_status=status;
+    /* An exit that the guest takes because it is being stopped is not an
+     * error; a genuine first status is kept by runtime_guest_exit_status. */
+    main_exit_status=runtime_guest_stop_requested() ? 0 : status;
     runtime_request_guest_stop();
     spartanport_longjmp(*main_exit_recovery,1);
 }
@@ -380,8 +384,6 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
 #ifdef GOW3_EMBEDDED_HOST
-    int stop_fault=runtime_stop_handle_execute_fault(info);
-    if(stop_fault) return stop_fault>0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 #endif
     if (code==EXCEPTION_BREAKPOINT && isa_table) {
         /* An int3 ISA site: emulated here; any other breakpoint goes on to the report below. */
@@ -416,11 +418,6 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
 #endif
             return EXCEPTION_CONTINUE_SEARCH;
         }
-#ifdef GOW3_EMBEDDED_HOST
-        /* Stop may have been published while this fault waited for the VM lock. */
-        stop_fault=runtime_stop_handle_execute_fault(info);
-        if(stop_fault) return stop_fault>0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
-#endif
 #endif
         /* GPU page tracking resolves protection faults on committed guest pages. */
         if (gpu_enabled && spartanportgpu_handle_fault(info,(void *)record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
@@ -438,8 +435,12 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
         }
     }
 #ifdef GOW3_EMBEDDED_HOST
-    /* Known ISA traps have already been emulated above. These remaining
-     * synchronous CPU exceptions do not require retrying a memory write. */
+    /* Everything the pager, the GPU tracker and the ISA table can repair has
+     * been handled above. What remains in guest code ends the game session
+     * (or, while stopping, just this thread), never the host application. */
+    if(code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_DATATYPE_MISALIGNMENT || code==EXCEPTION_BREAKPOINT) {
+        if(native_fault_redirect(info,-27)) return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if(code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
        code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_INT_OVERFLOW) {
         if(native_fault_redirect(info,-24)) return EXCEPTION_CONTINUE_EXECUTION;
@@ -1444,7 +1445,6 @@ int main(int argc, char **argv) {
         ++native_fault_count;
     }
     __atomic_store_n(&native_fault_ready,1,__ATOMIC_RELEASE);
-    runtime_stop_publish_code();
 #endif
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     publish_engine_fps();
@@ -1493,14 +1493,14 @@ int main(int argc, char **argv) {
 #ifdef GOW3_EMBEDDED_HOST
             spartanport_jmp_buf module_exit;
             if (spartanport_setjmp(module_exit)) {
-                main_exit_recovery=NULL;
+                set_main_boundary(NULL);
                 return main_exit_status;
             }
-            main_exit_recovery=&module_exit;
+            set_main_boundary(&module_exit);
 #endif
             int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
 #ifdef GOW3_EMBEDDED_HOST
-            main_exit_recovery=NULL;
+            set_main_boundary(NULL);
 #endif
             printf("Module %" PRIu64 " initializer returned %d\n",m,result);
             if (result) {
@@ -1525,16 +1525,16 @@ int main(int argc, char **argv) {
 #ifdef GOW3_EMBEDDED_HOST
     spartanport_jmp_buf entry_exit;
     if (spartanport_setjmp(entry_exit)) {
-        main_exit_recovery=NULL;
+        set_main_boundary(NULL);
         runtime_thread_close_guest_admission();
         runtime_thread_clear_key_values_current();
         return main_exit_status;
     }
-    main_exit_recovery=&entry_exit;
+    set_main_boundary(&entry_exit);
 #endif
     ((Entry)(image + entry))(&params, guest_exit);
 #ifdef GOW3_EMBEDDED_HOST
-    main_exit_recovery=NULL;
+    set_main_boundary(NULL);
 #endif
 #else
     /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
@@ -1547,7 +1547,6 @@ int main(int argc, char **argv) {
     /* A natural return from the native entry is NOT a successful stop.
      * The main worker may now return to the coordinator, but other guest
      * threads can still be alive. Never grant permission to restore the UI. */
-    main_exit_recovery=NULL;
     runtime_thread_close_guest_admission();
     if (!runtime_guest_stop_requested()) runtime_thread_keys_cleanup();
     return 20;
@@ -1570,7 +1569,7 @@ int gow3_probe_main(int argc,char **argv) {
     if (spartanport_setjmp(recovery)==0) result=probe_run(argc,argv);
     else result=1;
     bootstrap_recovery=NULL;
-    main_exit_recovery=NULL;
+    set_main_boundary(NULL);
     runtime_request_guest_stop();
     if (!runtime_thread_detach_host_current()) return 22;
     return result;

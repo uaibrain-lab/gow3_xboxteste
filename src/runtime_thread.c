@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "guest_boundary.h"
+#include "runtime_stop.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,7 @@ typedef struct GuestThread {
     int host_detached; /* host callback thread explicitly relinquished its guest TLS */
     int native_reaped; /* joinable pthread has been joined by the coordinator */
 #ifdef GOW3_EMBEDDED_HOST
+    RuntimeStopThread stop;
     int join_in_progress;
     int exit_boundary_armed; /* accessed exclusively by owning native thread */
     int startup_state; /* 0 pending, 1 TLS + native handle ready, -1 failed */
@@ -229,6 +231,14 @@ static int attach_checked(GuestThread *t) {
 #endif
         return 0;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    if (!runtime_stop_thread_enter(&t->stop)) {
+        fputs("STOP: guest thread cannot be registered for a terminal stop\n",stderr);
+        set_gs(NULL);
+        _aligned_free(block);
+        return 0;
+    }
+#endif
     t->tls_block=block; t->tcb=tcb;
     current=t;
     return 1;
@@ -370,6 +380,9 @@ int runtime_thread_detach_host_current(void) {
     if(!cleanup_current_guest_locks()) return 0;
 #endif
     if (tls_slot!=TLS_OUT_OF_INDEXES && !TlsSetValue(tls_slot,NULL)) return 0;
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_stop_thread_leave();
+#endif
     runtime_thread_release_module_tls_current();
     runtime_thread_clear_key_values_current();
     runtime_fault_recover=NULL;
@@ -641,10 +654,12 @@ static void *host_start(void *p) {
         if (!runtime_guest_stop_requested()) {
             if (!exit_setjmp(t)) {
                 t->exit_boundary_armed=1;
+                runtime_stop_set_entry(t->exit_jump);
                 /* A stop between startup admission and setjmp need not
                  * execute even a single additional guest instruction. */
                 if (!runtime_guest_stop_requested()) t->result=t->entry(t->argument);
             }
+            runtime_stop_set_entry(NULL);
             t->exit_boundary_armed=0;
             /* On process stop, the guest's destructors may call already
              * canceled imports or re-enter exit. Drop keys in ordered teardown. */
@@ -661,6 +676,8 @@ static void *host_start(void *p) {
 #endif
 #ifdef GOW3_UWP
 #ifdef GOW3_EMBEDDED_HOST
+    /* The last guest instruction of this thread has run. */
+    runtime_stop_thread_leave();
     if(!cleanup_current_guest_locks()) return t->result;
 #endif
     runtime_thread_release_module_tls_current();
@@ -879,10 +896,6 @@ static ABI int32_t thread_detach(GuestThread *t) {
 #endif
 }
 #ifdef GOW3_EMBEDDED_HOST
-unsigned long long *runtime_thread_entry_boundary(void) {
-    GuestThread *t=current;
-    return t && !t->host_owned && t->exit_boundary_armed ? t->exit_jump : NULL;
-}
 void runtime_thread_exit_guest_current(void *value) {
     GuestThread *t=current;
     if (!t || t->host_owned || !t->exit_boundary_armed) return;

@@ -49,8 +49,8 @@ typedef struct {
 _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
-typedef struct { int used, host, writable, stop_mutation; Listing *dir; size_t position; char path[512]; } File;
-typedef struct { char guest[64]; char host[768]; int read_only, save_transaction, dirty_lease, publishing; } Mount;
+typedef struct { int used, host, writable; Listing *dir; size_t position; char path[512]; } File;
+typedef struct { char guest[64]; char host[768]; int read_only, save_transaction, dirty_lease, publishing, failed; } Mount;
 static File files[MAX_FILES];
 static unsigned char file_reserved[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
@@ -70,8 +70,25 @@ static unsigned char file_closing[MAX_FILES];
 static SRWLOCK mount_lifetime=SRWLOCK_INIT;
 #endif
 #ifdef GOW3_UWP
-/* A failed durable close cannot be retroactively reported as clean shutdown. */
-static int durable_close_failed;
+/* Failed writes, flushes and closes. Diagnostic: each one also marks the save
+ * mount it belongs to, whose stage is then discarded instead of published. An
+ * error elsewhere (scratch files, a removed USB drive) condemns no save. */
+static size_t durable_failures;
+static void durable_failure_locked(const char *guest) {
+    ++durable_failures;
+    for(size_t i=0;i<mount_count;++i) {
+        const size_t n=strlen(mounts[i].guest);
+        if(mounts[i].save_transaction && !strncmp(guest,mounts[i].guest,n) &&
+           (!guest[n] || guest[n]=='/')) mounts[i].failed=1;
+    }
+}
+static void durable_failure(const char *guest) {
+    const int saved=errno;
+    pthread_mutex_lock(&lock);
+    durable_failure_locked(guest);
+    pthread_mutex_unlock(&lock);
+    errno=saved;
+}
 #endif
 
 /* Opt-in diagnostics: separate time in the host read from guest-page copying.
@@ -184,9 +201,12 @@ int runtime_file_mount(const char *guest,const char *host) {
     return runtime_file_mount_access(guest,host,0);
 }
 #ifdef GOW3_EMBEDDED_HOST
-/* A successful guest unmount is the save transaction commit boundary.
- * Exclude concurrent path I/O and require every descriptor to have closed
- * durably before releasing the mount's dirty lease. */
+/* The guest's unmount is the save transaction's commit boundary. Exclude
+ * concurrent path I/O and require every descriptor to have closed.
+ * EBUSY: still mounted. Any other result unmounts and ends the lease: 0 when
+ * a dirty mount was published (or a clean one needed nothing), EIO when its
+ * stage must be discarded. A failed save is reported to the game, keeps the
+ * previous version, and leaves the player able to save again and to exit. */
 int runtime_file_unmount_save(const char *guest,int (*publish)(void *),void *context) {
     int result=ENOENT;
     AcquireSRWLockExclusive(&mount_lifetime);
@@ -201,11 +221,9 @@ int runtime_file_unmount_save(const char *guest,int (*publish)(void *),void *con
             if(f->used && !strncmp(f->path,m->guest,n) &&
                (!f->path[n] || f->path[n]=='/')) { result=EBUSY; break; }
         }
-#ifdef GOW3_UWP
-        if(!result && durable_close_failed) result=EIO;
-#endif
-        if(!result && m->dirty_lease) {
-            if(!publish) result=EIO;
+        if(result) break;
+        if(m->dirty_lease) {
+            if(!publish || m->failed) result=EIO;
             else {
                 /* All mount table writers take mount_lifetime exclusively.
                  * Keep the dirty lease and stable slot while flushing the
@@ -220,10 +238,8 @@ int runtime_file_unmount_save(const char *guest,int (*publish)(void *),void *con
                 if(!published) result=EIO;
             }
         }
-        if(!result) {
-            if(m->dirty_lease) runtime_stop_end_mutation();
-            *m=mounts[--mount_count];
-        }
+        if(m->dirty_lease) runtime_stop_end_mutation();
+        *m=mounts[--mount_count];
         break;
     }
     pthread_mutex_unlock(&lock);
@@ -264,7 +280,7 @@ void runtime_file_configure(const char *app0,const char *user) {
     }
 }
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
-static int translate_access(const char *guest,char *out,size_t size,int mutation) {
+static int translate_mount(const char *guest,char *out,size_t size,int mutation,char mount[64]) {
     if (!guest || !*guest) return ENOENT;
     char buffer[1024];
     int n=guest[0]!='/' ? snprintf(buffer,sizeof(buffer),"/app0/%s",guest)
@@ -277,6 +293,12 @@ static int translate_access(const char *guest,char *out,size_t size,int mutation
 #endif
     for (const char *p=buffer;(p=strstr(p,".."));p+=2)
         if ((p==buffer || p[-1]=='/') && (p[2]==0 || p[2]=='/')) return EACCES;
+#ifdef _WIN32
+    /* Win32 drops trailing dots and spaces from a component, so ".. " would
+     * still climb out of the mount and "data." would alias "data". */
+    for (const char *p=buffer+1;*p;++p)
+        if ((*p=='.' || *p==' ') && (!p[1] || p[1]=='/') && !(*p=='.' && p[-1]=='/')) return EACCES;
+#endif
     pthread_mutex_lock(&lock);
     size_t best=0; Mount *m=NULL;
     for (size_t i=0;i<mount_count;++i) {
@@ -291,9 +313,13 @@ static int translate_access(const char *guest,char *out,size_t size,int mutation
 #ifdef GOW3_EMBEDDED_HOST
     else if(mutation) result=mark_mount_dirty_locked(m);
 #endif
+    if (!result && mount) snprintf(mount,64,"%s",m->guest);
     pthread_mutex_unlock(&lock);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     return result;
+}
+static int translate_access(const char *guest,char *out,size_t size,int mutation) {
+    return translate_mount(guest,out,size,mutation,NULL);
 }
 static int translate(const char *guest,char *out,size_t size) { return translate_access(guest,out,size,0); }
 static int host_flags(int flags) {
@@ -446,9 +472,6 @@ static int64_t do_open_impl(const char *guest,int flags,int mode,int fd) {
 #endif
     pthread_mutex_lock(&lock);
     files[fd]=(File){.used=1,.host=host,.dir=dir,.writable=(flags&3)!=0};
-#ifdef GOW3_EMBEDDED_HOST
-    files[fd].stop_mutation=(flags & (3|0x8|0x200|0x400|0x800))!=0;
-#endif
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -468,6 +491,10 @@ static int64_t do_open_impl(const char *guest,int flags,int mode,int fd) {
 }
 static int64_t do_open(const char *guest,int flags,int mode) {
 #ifdef GOW3_EMBEDDED_HOST
+    /* The lease covers creation and truncation only. A writable descriptor on
+     * a save mount is covered by that mount's dirty lease; one anywhere else
+     * (logs, caches) may stay open for the whole session and must not keep
+     * the player from exiting. Teardown flushes and closes it. */
     const int mutation=(flags & (3|0x8|0x200|0x400|0x800))!=0;
     if(mutation && !runtime_stop_begin_mutation()) return -ECANCELED;
 #endif
@@ -494,7 +521,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     ReleaseSRWLockShared(&mount_lifetime);
 #endif
 #ifdef GOW3_EMBEDDED_HOST
-    if(mutation && r<0) runtime_stop_end_mutation();
+    if(mutation) runtime_stop_end_mutation();
 #endif
     return r;
 }
@@ -522,12 +549,11 @@ static int64_t fd_close_serialized(int fd) {
     pthread_mutex_lock(&lock);
 #endif
 #ifdef GOW3_UWP
-    /* Publish failure before clearing the slot or dropping its mutation
-     * lease. Read-only close failures also prevent clean runtime release. */
-    if(error) durable_close_failed=1;
+    /* Before clearing the slot: unmount must see either the descriptor or
+     * its failure. */
+    if(error) durable_failure_locked(f->path);
 #endif
 #ifdef GOW3_EMBEDDED_HOST
-    if(f->stop_mutation) runtime_stop_end_mutation();
     file_closing[fd]=0;
 #endif
     *f=(File){0};
@@ -536,7 +562,9 @@ static int64_t fd_close_serialized(int fd) {
 }
 #ifdef GOW3_UWP
 /* After all guest and HLE file users have stopped. Do not close host stdio.
- * Keep failure sticky; the caller must not announce a clean library return. */
+ * 0 only while an operation is in flight. A flush that fails here is logged:
+ * nothing unpublished becomes a save, so it must not trap the player in a
+ * teardown that can never complete. */
 int runtime_file_shutdown_quiescent(void) {
 #ifdef GOW3_EMBEDDED_HOST
     /* A pending generation publish or path operation is not quiescent.
@@ -561,30 +589,30 @@ int runtime_file_shutdown_quiescent(void) {
         File *f=&files[fd];
         if (!f->used) continue;
         if (f->host>=0) {
-            if (f->writable && fsync(f->host)) durable_close_failed=1;
-            if (close(f->host)) durable_close_failed=1;
+            int failed=f->writable && fsync(f->host);
+            if (close(f->host)) failed=1;
+            if (failed) {
+                ++durable_failures;
+                fprintf(stderr,"Runtime: %s could not be flushed at exit\n",f->path);
+            }
         }
         free_listing(f->dir);
-#ifdef GOW3_EMBEDDED_HOST
-        if(f->stop_mutation) runtime_stop_end_mutation();
-#endif
         *f=(File){0};
     }
-    int ok=!durable_close_failed;
-    if (ok) {
 #ifdef GOW3_EMBEDDED_HOST
-        for(size_t i=0;i<mount_count;++i)
-            if(mounts[i].dirty_lease) runtime_stop_end_mutation();
+    for(size_t i=0;i<mount_count;++i)
+        if(mounts[i].dirty_lease) runtime_stop_end_mutation();
 #endif
-        memset(mounts,0,sizeof(mounts));
-        mount_count=0;
-        snprintf(user_root,sizeof(user_root),"user");
-    }
+    if (durable_failures) fprintf(stderr,"Runtime: %zu file flush or write failures in this session\n",durable_failures);
+    durable_failures=0;
+    memset(mounts,0,sizeof(mounts));
+    mount_count=0;
+    snprintf(user_root,sizeof(user_root),"user");
     pthread_mutex_unlock(&lock);
 #ifdef GOW3_EMBEDDED_HOST
     ReleaseSRWLockExclusive(&mount_lifetime);
 #endif
-    return ok;
+    return 1;
 }
 #endif
 static int host_fd(int fd) {
@@ -789,6 +817,10 @@ static int64_t fd_write_serialized(int fd,const void *buffer,uint64_t size) {
     if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
 #endif
     int64_t r=do_write_impl(fd,buffer,size);
+#ifdef GOW3_UWP
+    /* Also short writes (full disk): a save missing bytes is never published. */
+    if(fd>=3 && (r<0 || (uint64_t)r<size)) durable_failure(files[fd].path);
+#endif
 #ifdef GOW3_EMBEDDED_HOST
     if(fd>=3) runtime_stop_end_mutation();
 #endif
@@ -811,6 +843,9 @@ static int64_t fd_pwrite_serialized(int fd,const void *buffer,uint64_t size,int6
     if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
 #endif
     int64_t r=do_pwrite_impl(fd,buffer,size,offset);
+#ifdef GOW3_UWP
+    if(fd>=3 && (r<0 || (uint64_t)r<size)) durable_failure(files[fd].path);
+#endif
 #ifdef GOW3_EMBEDDED_HOST
     if(fd>=3) runtime_stop_end_mutation();
 #endif
@@ -909,9 +944,13 @@ static int64_t path_op(const char *guest,int op,int mode) {
 }
 static int64_t do_rename_impl(const char *from,const char *to) {
     if (game_path(from) || game_path(to)) return -EROFS;
-    char a[1024],b[1024];
-    int e=translate_access(from,a,sizeof(a),1);
-    if (!e) e=translate_access(to,b,sizeof(b),1);
+    char a[1024],b[1024],source[64],target[64];
+    /* As on PS4, a rename cannot leave its mount: moving a file out of one
+     * save's private stage into another would split both transactions. */
+    int e=translate_mount(from,a,sizeof(a),0,source);
+    if (!e) e=translate_mount(to,b,sizeof(b),0,target);
+    if (!e && strcmp(source,target)) e=EXDEV;
+    if (!e) e=translate_mount(from,a,sizeof(a),1,NULL);
     if (e) return -e;
 #ifdef _WIN32
     /* POSIX rename replaces an existing target; the CRT's fails. */
@@ -953,6 +992,9 @@ static int64_t fd_ftruncate_serialized(int fd,int64_t length) {
     if(fd>=3 && !runtime_stop_begin_mutation()) return -ECANCELED;
 #endif
     int64_t r=do_ftruncate_impl(fd,length);
+#ifdef GOW3_UWP
+    if(fd>=3 && r<0 && r!=-EINVAL) durable_failure(files[fd].path);
+#endif
 #ifdef GOW3_EMBEDDED_HOST
     if(fd>=3) runtime_stop_end_mutation();
 #endif
@@ -974,7 +1016,7 @@ static int64_t do_truncate_impl(const char *guest,int64_t length) {
 #endif
     if(close(h) && !e) e=errno ? errno : EIO;
 #ifdef GOW3_UWP
-    if(e) { pthread_mutex_lock(&lock); durable_close_failed=1; pthread_mutex_unlock(&lock); }
+    if(e) durable_failure(guest);
 #endif
     return e ? -e : 0;
 #else
@@ -1003,11 +1045,7 @@ static int64_t fd_fsync_serialized(int fd) {
     if(!fsync(h)) return 0;
     const int e=errno ? errno : EIO;
 #ifdef GOW3_UWP
-    if(fd>=3 && files[fd].writable) {
-        pthread_mutex_lock(&lock);
-        durable_close_failed=1;
-        pthread_mutex_unlock(&lock);
-    }
+    if(fd>=3 && files[fd].writable) durable_failure(files[fd].path);
 #endif
     return -e;
 }
