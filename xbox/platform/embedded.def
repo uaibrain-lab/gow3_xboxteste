@@ -3,6 +3,7 @@ EXPORTS
     gow3_uwp_embedded_abi_version
     gow3_uwp_prepare_boot_plan
     gow3_uwp_destroy_boot_plan
+    gow3_uwp_boot_plan_set_hud_defaults
     gow3_uwp_bind_host_window
     gow3_uwp_run_prepared_plan
     gow3_uwp_request_guest_stop

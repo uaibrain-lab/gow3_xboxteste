@@ -220,6 +220,14 @@ void Load() {
             Set(v, key, value);
         }
     }
+#ifdef GOW3_EMBEDDED_HOST
+    // "<shown> <items>" from the host's own performance setting; without it the
+    // readout stays off, whatever an earlier standalone profile said.
+    unsigned shown = 0, items = 0;
+    if (const char* hud = std::getenv("SPARTAN_HOST_HUD")) std::sscanf(hud, "%u %u", &shown, &items);
+    v.show_fps = shown != 0 && items != 0;
+    if (items) v.overlay_items = items;
+#endif
     v.startup_preset = v.preset;
     v.startup_upscaler = v.upscaler;
     v.startup_object_motion = v.object_motion;

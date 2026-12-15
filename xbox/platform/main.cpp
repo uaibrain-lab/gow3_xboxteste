@@ -584,6 +584,7 @@ struct Gow3BootPlan {
     std::string resolution;
     std::string direct_memory;
     std::string dump,engine_root,user;
+    std::string hud="0 0"; // SPARTAN_HOST_HUD
 };
 
 static bool known_resolution(const std::string& name) {
@@ -656,6 +657,13 @@ extern "C" const char* gow3_uwp_boot_plan_argument(const Gow3BootPlan* plan,unsi
 }
 extern "C" const char* gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan* plan) {
     return plan?plan->direct_memory.c_str():nullptr;
+}
+// The host's performance preference, before the plan runs. `items` uses the bits
+// of SpartanPerfStats::Item (gpu/shim/spartanport_perf_stats.h).
+extern "C" int gow3_uwp_boot_plan_set_hud_defaults(Gow3BootPlan* plan,int shown,unsigned items) {
+    if(!plan||items>=(1u<<7)) return 0;
+    try { plan->hud=std::string(shown ? "1 " : "0 ")+std::to_string(items); return 1; }
+    catch(...) { return 0; }
 }
 extern "C" void gow3_uwp_destroy_boot_plan(Gow3BootPlan* plan) { delete plan; }
 
@@ -739,6 +747,7 @@ std::map<std::string,std::string> embedded_environment(const Gow3BootPlan& plan)
         {"SPARTAN_PAD_FILE",plan.engine_root+"\\controls.txt"},
         {"SPARTAN_CAPTURE_TRIGGER",plan.engine_root+"\\capture.txt"},
         {"SPARTAN_TOGGLE_FILE",plan.engine_root+"\\toggles.txt"},
+        {"SPARTAN_HOST_HUD",plan.hud},
         {"SPARTAN_UPSCALER","off"},{"SPARTAN_READBACK_LINEAR","1"},
         {"SPARTAN_NO_MSAA","1"},{"SPARTAN_DRAW_PIPE","1"},
         {"SPARTAN_VK_RECORD_THREAD","1"},{"SPARTAN_COPY_THREADS","2"},

@@ -913,8 +913,10 @@ void LoadingScreen() {
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
     const u32 done = loading_done, total = loading_total;
     ImGui::SetWindowFontScale(1.6f);
+    const bool hosted = host_owns_menu.load(std::memory_order_acquire); // the host's language
     ImGui::TextUnformatted(loading_label.empty()
-                              ? (total ? "Loading shader cache..." : "Preparing graphics...")
+                              ? (hosted ? (total ? "Carregando shaders..." : "Preparando os graficos...")
+                                        : (total ? "Loading shader cache..." : "Preparing graphics..."))
                               : loading_label.c_str());
     ImGui::SetWindowFontScale(1.0f);
     if (total) {
@@ -923,7 +925,8 @@ void LoadingScreen() {
                       u32(u64(done) * 100 / total));
         ImGui::ProgressBar(float(done) / float(total), ImVec2(-1.0f, 0.0f), count);
     }
-    ImGui::TextDisabled(loading_label.empty() ? "The first start after an update takes longer." :
+    ImGui::TextDisabled(loading_label.empty() ? (hosted ? "A primeira partida demora mais."
+                                                       : "The first start after an update takes longer.") :
                        "Other shaders will be prepared during gameplay.");
     ImGui::End();
 }
@@ -1434,7 +1437,8 @@ void SetLoadingLabel(const std::string& label) {
 
 bool Visible() {
     if (host_owns_menu.load(std::memory_order_acquire))
-        return initialized && (text_entry_active || choice_active || choice_retiring
+        return initialized && (loading || SpartanSettings::Get().show_fps ||
+                               text_entry_active || choice_active || choice_retiring
 #ifdef GOW3_EMBEDDED_HOST
                                || host_exit_menu != 0
 #endif
@@ -1531,6 +1535,15 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         }
         if (background_total && !loading && !menu_open) {
             BackgroundLoading();
+        }
+    } else {
+        // The host owns the menus, but only the motor can tell the player that a
+        // first start is preparing shaders and not frozen. The performance
+        // readout follows the host's own setting (SPARTAN_HOST_HUD).
+        if (loading) {
+            LoadingScreen();
+        } else if (SpartanSettings::Get().show_fps) {
+            FpsCounter();
         }
     }
 #ifdef GOW3_EMBEDDED_HOST
