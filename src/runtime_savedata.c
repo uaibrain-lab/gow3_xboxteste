@@ -299,6 +299,7 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
     pthread_mutex_lock(&lock);
 #ifdef GOW3_EMBEDDED_HOST
+    if(save_writer_close_failed) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     SaveGeneration old;
     int exists=save_generation_resolve(base,dir->data,&old);
     if(exists<0) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
@@ -355,8 +356,7 @@ static int32_t mount_impl(int32_t user, const char *title, const DirName *dir, u
 #endif
 #ifdef GOW3_EMBEDDED_HOST
         if(stages[slot].generation[0]) remove_tree(stages[slot].generation);
-        save_writer_unlock(&stages[slot]);
-        memset(&stages[slot],0,sizeof(stages[slot]));
+        if(save_writer_unlock(&stages[slot])) memset(&stages[slot],0,sizeof(stages[slot]));
 #endif
         slots[slot].used=0;
         memset(result,0,sizeof(*result));
@@ -417,10 +417,16 @@ static ABI int32_t save_umount(const MountPoint *point) {
             /* Only a stage that never published can be discarded here. */
             if(stages[slot].generation[0] && !stage_published[slot])
                 remove_tree(stages[slot].generation);
-            save_writer_unlock(&stages[slot]);
-            memset(&stages[slot],0,sizeof(stages[slot]));
-            stage_published[slot]=0;
-            slots[slot].used=0; result=0;
+            /* Publication already completed, or the clean stage was
+             * discarded. Do not expose this now-unmounted slot again.
+             * A failed writer close retains the stage record and fails
+             * session teardown, without undoing a committed generation. */
+            slots[slot].used=0;
+            if(save_writer_unlock(&stages[slot])) {
+                memset(&stages[slot],0,sizeof(stages[slot]));
+                stage_published[slot]=0;
+                result=0;
+            } else result=ERR_INTERNAL;
         }
 #else
         runtime_file_unmount(point->data);
@@ -500,6 +506,7 @@ static int32_t save_delete_impl(const Delete *d) {
         return ERR_BAD_MOUNTED;
     }
 #ifdef GOW3_EMBEDDED_HOST
+    if(save_writer_close_failed) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     SaveGeneration g;
     int exists=save_generation_resolve(base,d->dir->data,&g);
     if(exists<=0) { pthread_mutex_unlock(&lock); return exists<0 ? ERR_INTERNAL : ERR_NOT_FOUND; }
@@ -511,7 +518,7 @@ static int32_t save_delete_impl(const Delete *d) {
     if(!writer) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
     exists=save_generation_resolve(base,d->dir->data,&g);
     int ok=exists==1 && replace_save_file(g.marker,"deleted",7);
-    CloseHandle(writer);
+    if(!save_writer_close(writer)) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     if(!ok) { pthread_mutex_unlock(&lock); return exists==0 ? ERR_NOT_FOUND : ERR_INTERNAL; }
 #else
     if (stat(host,&st)) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
@@ -723,10 +730,22 @@ static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t
  * succeeds. No save directory is removed, truncated, or recreated here. */
 int runtime_savedata_shutdown_quiescent(void) {
     pthread_mutex_lock(&lock);
-    if (__atomic_load_n(&save_io_failed,__ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&save_io_failed,__ATOMIC_ACQUIRE)
+#ifdef GOW3_EMBEDDED_HOST
+        || save_writer_close_failed || save_writer_uncertain
+#endif
+    ) {
         pthread_mutex_unlock(&lock);
         return 0;
     }
+#ifdef GOW3_EMBEDDED_HOST
+    /* Close every catalog owner before clearing any session records.
+     * Retain the failed stage and never retry the ambiguous handle. */
+    for(int i=0;i<SLOTS;++i) if(!save_writer_unlock(&stages[i])) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+#endif
     for (int i=0;i<SLOTS;++i) if (slots[i].used) {
         char point[32];
         snprintf(point,sizeof(point),"/savedata%d",i);
@@ -736,7 +755,6 @@ int runtime_savedata_shutdown_quiescent(void) {
 #ifdef GOW3_EMBEDDED_HOST
     /* Terminal shutdown never publishes an unfinished transaction.
      * Its explicit pending record permits safe recovery on next mount. */
-    for(int i=0;i<SLOTS;++i) save_writer_unlock(&stages[i]);
     memset(stages,0,sizeof(stages));
     memset(stage_published,0,sizeof(stage_published));
 #endif

@@ -61,9 +61,24 @@ static int save_generation_resolve(const char *base,const char *name,SaveGenerat
            (a&FILE_ATTRIBUTE_DIRECTORY) && (b&FILE_ATTRIBUTE_DIRECTORY) &&
            !(a&FILE_ATTRIBUTE_REPARSE_POINT) && !(b&FILE_ATTRIBUTE_REPARSE_POINT) ? 1 : -1;
 }
+/* All writer operations are serialized by the save service lock.
+ * A failed CloseHandle is terminal for this session: do not reacquire
+ * catalog ownership or retry a potentially recycled native value. */
+static int save_writer_close_failed;
+static HANDLE save_writer_uncertain;
+static int save_writer_close(HANDLE h) {
+    if(!h) return 1;
+    if(save_writer_close_failed) return 0;
+    if(CloseHandle(h)) return 1;
+    save_writer_uncertain=h;
+    save_writer_close_failed=1;
+    fprintf(stderr,"Save writer: native close failed (%lu)\n",(unsigned long)GetLastError());
+    return 0;
+}
 /* Exclusive catalog ownership covers staging, publication and recovery.
  * A process crash closes the handle; no PID/time heuristics are needed. */
 static HANDLE save_writer_lock(const char *parent) {
+    if(save_writer_close_failed) return NULL;
     DWORD attr=GetFileAttributesA(parent);
     if(attr==INVALID_FILE_ATTRIBUTES || !(attr&FILE_ATTRIBUTE_DIRECTORY) ||
        (attr&FILE_ATTRIBUTE_REPARSE_POINT)) return NULL;
@@ -88,12 +103,14 @@ static HANDLE save_writer_lock(const char *parent) {
     BY_HANDLE_FILE_INFORMATION info;
     if(!GetFileInformationByHandle(h,&info) ||
        (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))) {
-        CloseHandle(h); return NULL;
+        save_writer_close(h); return NULL;
     }
     return h;
 }
-static void save_writer_unlock(SaveGeneration *g) {
-    if(g->writer) { CloseHandle(g->writer); g->writer=NULL; }
+static int save_writer_unlock(SaveGeneration *g) {
+    if(!save_writer_close(g->writer)) return 0;
+    g->writer=NULL;
+    return 1;
 }
 /* Only stages explicitly marked pending and never prepared for
  * publication can be removed. Older versions without this protocol,
@@ -169,6 +186,7 @@ static int save_copy_tree(const char *source,const char *dest,unsigned depth) {
 }
 static int save_generation_prepare(const char *base,const char *name,const SaveGeneration *old,int exists,SaveGeneration *stage) {
     static unsigned serial;
+    if(save_writer_close_failed) return 0;
     memset(stage,0,sizeof(*stage));
     char parent[700];
     if(!save_generation_parent(base,name,parent) || make_dirs(parent) ||
@@ -210,15 +228,14 @@ static int save_generation_prepare(const char *base,const char *name,const SaveG
     if(ok) return 1;
     remove_tree(stage->generation);
 rejected:
-    save_writer_unlock(stage);
-    stage->generation[0]=0;
+    if(save_writer_unlock(stage)) stage->generation[0]=0;
     return 0;
 }
 static int save_generation_publish(const SaveGeneration *stage) {
     char intent[700];
     /* Seal before publishing. After this point even a crash with an
      * uncertain marker replacement must retain this generation. */
-    return stage->writer && stage->generation[0] && save_generation_id(stage->id) &&
+    return !save_writer_close_failed && stage->writer && stage->generation[0] && save_generation_id(stage->id) &&
            save_join(intent,sizeof(intent),stage->generation,"publish.intent") &&
            replace_save_file(intent,stage->id,strlen(stage->id)) &&
            replace_save_file(stage->marker,stage->id,strlen(stage->id));
