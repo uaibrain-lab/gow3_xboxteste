@@ -1,7 +1,7 @@
 name: G0 embedded DLL compile and link
 on:
   push:
-    branches: ['g0/dll-link-20261215']
+    branches: ['g0/dll-link-20261215', 'g0/nx-dll-link-20261213']
 permissions:
   contents: read
 concurrency:
@@ -20,8 +20,9 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
-      - name: Cache pinned dependencies
-        uses: actions/cache@v4
+      - name: Restore pinned dependencies
+        id: deps
+        uses: actions/cache/restore@v4
         with:
           path: xbox\.local\deps
           key: deps-vs2026-${{ hashFiles('xbox/scripts/fetch-deps.py', 'xbox/scripts/build-deps.ps1', 'xbox/scripts/boost-headers.py') }}
@@ -36,6 +37,13 @@ jobs:
       - name: Build pinned dependencies
         shell: pwsh
         run: .\xbox\scripts\build-deps.ps1
+      # Saved here, not after the job: a failing test must not cost a rebuild.
+      - name: Save pinned dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: xbox\.local\deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
       - name: Configure and link actual renderer and embedded runtime
         shell: pwsh
         run: |
@@ -47,27 +55,30 @@ jobs:
           cmake -S xbox -B xbox/.local/g0-link -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGOW3_BUILD_GRAPHICS=ON -DGOW3_LINK_RENDERER=ON -DGOW3_EMBEDDED_HOST=ON -DGOW3_EMBEDDED_DLL=ON -DGOW3_LINK_ONLY_VALIDATION=ON
           # Compile everything before stopping, and surface errors as annotations:
           # one run must report every broken file, not only the first one.
+          $script:failed = $false
           function Invoke-Build([string]$Target) {
             $log = "build-$Target.log"
             $PSNativeCommandUseErrorActionPreference = $false
-            cmake --build xbox/.local/g0-link --target $Target --parallel 4 -- -k 0 2>&1 | Tee-Object -FilePath $log
+            cmake --build xbox/.local/g0-link --target $Target --parallel 4 -- -k 0 2>&1 | Tee-Object -FilePath $log | Out-Host
             $code = $LASTEXITCODE
             if ($code) {
               $lines = Select-String -Path $log -Pattern '(: (fatal )?error|error: |error LNK)' | Select-Object -First 60 -ExpandProperty Line
               $text = (($lines -join "`n") -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
-              Write-Output "::error title=$Target failed::$text"
-              exit 1
+              Write-Host "::error title=$Target failed::$text"
+              $script:failed = $true
+              return $false
             }
+            return $true
           }
           function Invoke-Test([string]$Name) {
-            Invoke-Build $Name
+            if (!(Invoke-Build $Name)) { return }
             $PSNativeCommandUseErrorActionPreference = $false
             $out = & "xbox/.local/g0-link/$Name.exe" 2>&1 | Where-Object { "$_" -notmatch '^Runtime: (semaphore id|guest thread|save data)' } |
               Select-Object -Last 40 | Out-String
             $code = $LASTEXITCODE
             $text = ($out -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
-            if ($code) { Write-Output "::error title=$Name exit $code::$text"; exit 1 }
-            Write-Output "::notice title=$Name passed::$text"
+            if ($code) { Write-Host "::error title=$Name exit ${code}::$text"; $script:failed = $true; return }
+            Write-Host "::notice title=$Name passed::$text"
           }
           $env:PATH="$(Resolve-Path xbox/.local/deps/libwinpthread/bin);$env:PATH"
           # Run the isolated module tests before the expensive renderer link.
@@ -75,9 +86,10 @@ jobs:
           Invoke-Test gow3-session-cycle-test
           Invoke-Test gow3-save-transactions-test
           Invoke-Test gow3-sema-embedded-test
-          Invoke-Build gow3_uwp
+          if (!(Invoke-Build gow3_uwp)) { exit 1 }
           $dll = Get-Item xbox/.local/g0-link/uaibrain_gow3_embedded.dll
           dumpbin /exports $dll.FullName
           dumpbin /dependents $dll.FullName
           $hash = (Get-FileHash $dll.FullName -Algorithm SHA256).Hash
           Write-Output "::notice title=DLL linked::$($dll.Length) bytes sha256 $hash"
+          if ($script:failed) { exit 1 }

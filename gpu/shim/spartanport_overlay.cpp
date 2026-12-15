@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "spartanport_env.h"
 #include "spartanport_overlay.h"
 #ifdef GOW3_UWP
 #include "../../xbox/graphics/overlay.h"
@@ -227,7 +228,7 @@ void Choice(const char* label, std::atomic<int>& target, const char* const* labe
 // Controller button names in the help text follow SPARTAN_GLYPHS (run.py sets xbox or nintendo when
 // the glyph feature is on); unset is PlayStation. Read once: the environment is fixed for a run.
 static const char* PadText(const char* playstation, const char* xbox, const char* nintendo) {
-    static const char* style = std::getenv("SPARTAN_GLYPHS");
+    static const char* style = SpartanEnvCopy("SPARTAN_GLYPHS");
     if (!style) return playstation;
     return !std::strcmp(style, "xbox") ? xbox : !std::strcmp(style, "nintendo") ? nintendo : playstation;
 }

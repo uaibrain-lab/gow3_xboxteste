@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "spartanport_env.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 
 #include <algorithm>
@@ -159,7 +160,7 @@ void Write(VAddr presented) {
 void FrameCapture::OnFlip(VAddr presented_address) {
     last_presented.store(presented_address, std::memory_order_relaxed);
     flips.fetch_add(1, std::memory_order_release);
-    static const char* trigger = std::getenv("SPARTAN_CAPTURE_TRIGGER");
+    static const char* trigger = SpartanEnvCopy("SPARTAN_CAPTURE_TRIGGER");
     if (state.load(std::memory_order_relaxed) != Idle) {
         return;
     }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "spartanport_env.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/motion_history.h"
@@ -55,7 +56,7 @@ FfxVkPortableImage Describe(vk::Image image, vk::Format format, u32 width, u32 h
 /// <dir>/fNNN_<name>_<w>x<h>_<format>.raw, for checking temporal stability offline.
 /// Returns the frame number to dump, or -1.
 int DumpFrame() {
-    static const char* trigger = std::getenv("SPARTAN_DUMP_TRIGGER");
+    static const char* trigger = SpartanEnvCopy("SPARTAN_DUMP_TRIGGER");
     static int remaining = 0, index = 0, polls = 0;
     if (!trigger) {
         return -1;
@@ -268,7 +269,7 @@ bool TemporalUpscaler::RasterScaling() const {
 bool TemporalUpscaler::OnFrameStart() {
     // spartanport: SPARTAN_PRESET_FILE=<file> holding a preset number, read about once a second: switches
     // the preset like the menu does (scripted tests of live preset changes).
-    static const char* preset_file = std::getenv("SPARTAN_PRESET_FILE");
+    static const char* preset_file = SpartanEnvCopy("SPARTAN_PRESET_FILE");
     if (preset_file && ++preset_file_frames % 64 == 0) {
         if (FILE* f = std::fopen(preset_file, "r")) {
             int value = 0;
@@ -1898,7 +1899,7 @@ bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
     display = {vk::Image(it->second.image), it->second.format, it->second.width, it->second.height};
     // Diagnostic capture of the actual completed display buffer, including native UI.
     // SPARTAN_PRESENT_DUMP_COUNT=N: the trigger dumps N consecutive frames (temporal stability).
-    static const char* dump = std::getenv("SPARTAN_PRESENT_DUMP_TRIGGER");
+    static const char* dump = SpartanEnvCopy("SPARTAN_PRESENT_DUMP_TRIGGER");
     static const int dump_count = [] {
         const char* env = std::getenv("SPARTAN_PRESENT_DUMP_COUNT");
         return env ? std::max(1, std::atoi(env)) : 1;

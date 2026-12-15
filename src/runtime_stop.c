@@ -172,18 +172,29 @@ int runtime_stop_prepare_boundary_redirect(void *exception_info) {
 /* Registry and code locks are held by the caller, so the paused thread cannot
  * own either of them. */
 static void evict_locked(const RuntimeStopThread *t) {
-    if(SuspendThread(t->native)==(DWORD)-1) return;
-    CONTEXT ctx;
-    ctx.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER|CONTEXT_FLOATING_POINT|CONTEXT_EXCEPTION_REQUEST;
-    /* A thread whose exception is being delivered still shows the faulting
-     * guest RIP, but the kernel is about to replace its context. */
-    if(GetThreadContext(t->native,&ctx) &&
-       !((ctx.ContextFlags&CONTEXT_EXCEPTION_REPORTING) && (ctx.ContextFlags&CONTEXT_EXCEPTION_ACTIVE)) &&
-       guest_pc_locked((uintptr_t)ctx.Rip) && redirect_to_boundary(t,&ctx)) {
-        ctx.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER|CONTEXT_FLOATING_POINT;
-        SetThreadContext(t->native,&ctx); /* a failure is retried by the next pass */
+    /* SuspendThread only asks: GetThreadContext waits until the thread has run
+     * far enough to stop. One that is merely ready, behind others spinning at
+     * its own or a higher priority, would make that wait take whole quanta
+     * (up to 180 ms each), so it goes first. */
+    const int priority=GetThreadPriority(t->native);
+    if(priority==THREAD_PRIORITY_ERROR_RETURN) return;
+    SetThreadPriority(t->native,THREAD_PRIORITY_TIME_CRITICAL);
+    int redirected=0;
+    if(SuspendThread(t->native)!=(DWORD)-1) {
+        CONTEXT ctx;
+        ctx.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER|CONTEXT_FLOATING_POINT|CONTEXT_EXCEPTION_REQUEST;
+        /* A thread whose exception is being delivered still shows the faulting
+         * guest RIP, but the kernel is about to replace its context. */
+        if(GetThreadContext(t->native,&ctx) &&
+           !((ctx.ContextFlags&CONTEXT_EXCEPTION_REPORTING) && (ctx.ContextFlags&CONTEXT_EXCEPTION_ACTIVE)) &&
+           guest_pc_locked((uintptr_t)ctx.Rip) && redirect_to_boundary(t,&ctx)) {
+            ctx.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER|CONTEXT_FLOATING_POINT;
+            redirected=SetThreadContext(t->native,&ctx)!=0; /* a failure is retried by the next pass */
+        }
+        ResumeThread(t->native);
     }
-    ResumeThread(t->native);
+    /* A thread on its way out keeps a head start on those still spinning. */
+    SetThreadPriority(t->native,redirected ? THREAD_PRIORITY_HIGHEST : priority);
 }
 static int evict_pass(void) {
     size_t inside=0;
@@ -206,7 +217,7 @@ int runtime_stop_evict_guest(unsigned budget_ms) {
      * priority the coordinator waits a full quantum behind each of them. */
     const HANDLE me=GetCurrentThread();
     const int priority=GetThreadPriority(me);
-    SetThreadPriority(me,THREAD_PRIORITY_HIGHEST);
+    SetThreadPriority(me,THREAD_PRIORITY_TIME_CRITICAL);
     const ULONGLONG end=GetTickCount64()+budget_ms;
     int done;
     while(!(done=evict_pass()) && GetTickCount64()<end) Sleep(1);

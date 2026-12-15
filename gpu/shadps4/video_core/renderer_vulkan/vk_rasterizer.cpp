@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <xxhash.h>
+#include "spartanport_env.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "spartanport_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
@@ -1090,7 +1091,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         camera_motion->SetJitter(upscaler->Jitter());
         object_motion->OnFrameStart();
         NoteFrameStart();
-        static const char* scene_debug = std::getenv("SPARTAN_SCENE_DEBUG");
+        static const char* scene_debug = SpartanEnvCopy("SPARTAN_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
         scene_targets->debug = scene_debug_frame;
     } else if (regs.color_buffers[0] &&
