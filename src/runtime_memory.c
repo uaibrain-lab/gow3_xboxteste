@@ -1079,6 +1079,7 @@ static void *toggle_watcher(void *path) {
 #ifdef GOW3_EMBEDDED_HOST
 static DWORD WINAPI toggle_watcher_entry(void *path) {
     toggle_watcher(path);
+    compat_sleep_release_current();
     return 0;
 }
 #endif
