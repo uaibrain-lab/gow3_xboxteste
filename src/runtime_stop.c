@@ -98,6 +98,7 @@ int runtime_stop_thread_enter(RuntimeStopThread *record) {
     record->native=native;
     record->stack_low=low; record->stack_high=high;
     record->callback=NULL; record->entry=NULL;
+    record->priority_known=record->head_start=0;
     self=record;
     AcquireSRWLockExclusive(&thread_lock);
     record->registered=1;
@@ -123,7 +124,13 @@ void runtime_stop_set_entry(unsigned long long *jump) {
     if(self) __atomic_store_n(&self->entry,jump,__ATOMIC_RELEASE);
 }
 void runtime_stop_set_callback(Gow3GuestBoundary *boundary) {
-    if(self) __atomic_store_n(&self->callback,boundary,__ATOMIC_RELEASE);
+    if(!self) return;
+    __atomic_store_n(&self->callback,boundary,__ATOMIC_RELEASE);
+    /* Out of the callback, but its owner may return to a spinning guest: with
+     * the head start that would keep every other thread, the coordinator and
+     * the host's window included, off this core. */
+    if(__atomic_exchange_n(&self->head_start,0,__ATOMIC_ACQ_REL))
+        SetThreadPriority(GetCurrentThread(),self->priority);
 }
 
 extern IMAGE_DOS_HEADER __ImageBase;
@@ -171,16 +178,19 @@ int runtime_stop_prepare_boundary_redirect(void *exception_info) {
 
 /* Registry and code locks are held by the caller, so the paused thread cannot
  * own either of them. */
-static void evict_locked(const RuntimeStopThread *t) {
+static void evict_locked(RuntimeStopThread *t) {
     /* SuspendThread only asks: GetThreadContext waits until the thread has run
      * far enough to stop. One that is merely ready, behind others spinning at
      * its own or a higher priority, would make that wait take whole quanta
      * (up to 180 ms each), so it goes first. */
-    const int priority=GetThreadPriority(t->native);
-    if(priority==THREAD_PRIORITY_ERROR_RETURN) return;
+    if(!t->priority_known) {
+        const int priority=GetThreadPriority(t->native);
+        if(priority==THREAD_PRIORITY_ERROR_RETURN) return;
+        t->priority=priority; t->priority_known=1;
+    }
     SetThreadPriority(t->native,THREAD_PRIORITY_TIME_CRITICAL);
-    int redirected=0;
-    if(SuspendThread(t->native)!=(DWORD)-1) {
+    const int suspended=SuspendThread(t->native)!=(DWORD)-1;
+    if(suspended) {
         CONTEXT ctx;
         ctx.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER|CONTEXT_FLOATING_POINT|CONTEXT_EXCEPTION_REQUEST;
         /* A thread whose exception is being delivered still shows the faulting
@@ -189,12 +199,14 @@ static void evict_locked(const RuntimeStopThread *t) {
            !((ctx.ContextFlags&CONTEXT_EXCEPTION_REPORTING) && (ctx.ContextFlags&CONTEXT_EXCEPTION_ACTIVE)) &&
            guest_pc_locked((uintptr_t)ctx.Rip) && redirect_to_boundary(t,&ctx)) {
             ctx.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER|CONTEXT_FLOATING_POINT;
-            redirected=SetThreadContext(t->native,&ctx)!=0; /* a failure is retried by the next pass */
+            /* A failure is retried by the next pass. A thread on its way out
+             * keeps a head start on those still spinning. */
+            if(SetThreadContext(t->native,&ctx)) __atomic_store_n(&t->head_start,1,__ATOMIC_RELEASE);
         }
-        ResumeThread(t->native);
     }
-    /* A thread on its way out keeps a head start on those still spinning. */
-    SetThreadPriority(t->native,redirected ? THREAD_PRIORITY_HIGHEST : priority);
+    /* While it is paused: it takes the head start back by itself. */
+    SetThreadPriority(t->native,__atomic_load_n(&t->head_start,__ATOMIC_ACQUIRE) ? THREAD_PRIORITY_HIGHEST : t->priority);
+    if(suspended) ResumeThread(t->native);
 }
 static int evict_pass(void) {
     size_t inside=0;

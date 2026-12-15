@@ -134,15 +134,15 @@ static int request_until_done(ULONGLONG limit) {
 #endif
 static Worker workers[THREADS];
 static ULONGLONG slowest;
-static void full_session(void) {
+static void full_session(int nested) {
     CHECK(runtime_stop_register_exec(code,16384));
     CHECK(!runtime_stop_evict_guest(0)); /* never before the stop is published */
     for(int i=0;i<THREADS;++i) {
         static const int kinds[]={SPIN,CROSS_PAGE,CALL_HOST,DIRTY_STATE,NESTED};
-        start(&workers[i],kinds[i%5]);
+        start(&workers[i],nested ? NESTED : kinds[i%5]);
     }
     const ULONGLONG began=GetTickCount64();
-    CHECK(request_until_done(5000));
+    CHECK(request_until_done(2000));
     for(int i=0;i<THREADS;++i) finish(&workers[i]);
     const ULONGLONG took=GetTickCount64()-began;
     if(took>slowest) slowest=took;
@@ -153,7 +153,8 @@ static void full_session(void) {
 int main(void) {
     setvbuf(stdout,NULL,_IONBF,0);
     build_code();
-    for(session=1;session<=SESSIONS;++session) full_session();
+    /* Every fifth session, all of them return from a callback to a spinning guest. */
+    for(session=1;session<=SESSIONS;++session) full_session(session%5==0);
     printf("evict: %d sessions x %d threads, slowest stop %llu ms\n",session-1,THREADS,slowest);
 
     /* A thread blocked in host code is not touched, and leaves once it returns. */

@@ -17,7 +17,7 @@ void runtime_stop_end_mutation(void);
 int runtime_stop_register_exec(void *base,size_t size);
 
 /* One record per native thread that can run guest code. Each field is written
- * by the owning thread only; the coordinator reads them while that thread is
+ * by the owning thread only, except the last line; the coordinator reads them while it is
  * paused inside guest code, where they cannot change. */
 typedef struct RuntimeStopThread {
     void *native;                        /* owned handle, closed by leave */
@@ -26,6 +26,7 @@ typedef struct RuntimeStopThread {
     unsigned long long *volatile entry;   /* armed native entry, or NULL */
     struct RuntimeStopThread *next;
     int registered;
+    int priority,priority_known,head_start; /* set by the coordinator; the owner takes head_start back */
 } RuntimeStopThread;
 /* Both on the owning thread. Leave only outside every guest frame. */
 int runtime_stop_thread_enter(RuntimeStopThread *record);
