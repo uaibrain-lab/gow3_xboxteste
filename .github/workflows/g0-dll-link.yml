@@ -80,6 +80,7 @@ jobs:
             if ($p.WaitForExit(180000)) { $p.WaitForExit(); $code = $p.ExitCode } else { $p.Kill(); $p.WaitForExit(5000) | Out-Null }
             $out = Get-Content "$Name.out","$Name.err" | Where-Object { $_ -notmatch '^Runtime: (semaphore id|guest thread|save data)' } |
               Select-Object -Last 40 | Out-String
+            if (!$out.Trim()) { $out = '(no output)' }
             $text = ($out -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
             if ($code -ne 0) { Write-Host "::error title=$Name exit ${code}::$text"; $script:failed = $true; return }
             Write-Host "::notice title=$Name passed::$text"

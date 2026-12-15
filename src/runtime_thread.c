@@ -382,6 +382,7 @@ int runtime_thread_detach_host_current(void) {
     if (tls_slot!=TLS_OUT_OF_INDEXES && !TlsSetValue(tls_slot,NULL)) return 0;
 #ifdef GOW3_EMBEDDED_HOST
     runtime_stop_thread_leave();
+    compat_sleep_release_current();
 #endif
     runtime_thread_release_module_tls_current();
     runtime_thread_clear_key_values_current();
@@ -678,6 +679,7 @@ static void *host_start(void *p) {
 #ifdef GOW3_EMBEDDED_HOST
     /* The last guest instruction of this thread has run. */
     runtime_stop_thread_leave();
+    compat_sleep_release_current();
     if(!cleanup_current_guest_locks()) return t->result;
 #endif
     runtime_thread_release_module_tls_current();

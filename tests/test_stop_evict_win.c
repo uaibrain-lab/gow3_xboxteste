@@ -76,6 +76,9 @@ static __attribute__((noinline)) void callback_owner(Worker *w) {
 static DWORD WINAPI worker(void *argument) {
     Worker *w=argument;
     if(!runtime_stop_thread_enter(&w->record)) return 2;
+    /* As the game's spinning job workers (runtime_thread.c). At normal priority
+     * each new thread would first wait out the quanta of all spinning ones. */
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
     if(!spartanport_setjmp(w->entry)) {
         runtime_stop_set_entry(w->entry);
         if(w->kind>=NESTED) {

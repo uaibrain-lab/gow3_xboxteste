@@ -44,21 +44,22 @@ static GUEST void *t_join(void *a) { __atomic_add_fetch(&game.arrived,1,__ATOMIC
 /* Reacts to a canceled wait like a game would to the impossible: crashes. */
 static GUEST void *t_abort(void *a) { (void)a; __atomic_add_fetch(&game.arrived,1,__ATOMIC_SEQ_CST); if(import.sem_wait(game.sem,1,0)) import.self_exit(0); for(;;) ++sink; }
 enum { EXPECTED=13 };
+/* "WorkerThread" runs below normal, as the game's spinning job workers do. */
 static GUEST void guest_entry(void) {
     import.sem_create(&game.sem,"never",1,0,2,0);
     import.key_create(&game.key,key_destructor);
-    import.create(&game.threads[0],0,t_spin,&game,"spin");
-    import.create(&game.threads[1],0,t_owner,0,"owner");
-    import.create(&game.threads[2],0,t_contend,0,"contend");
-    import.create(&game.threads[3],0,t_trylock,0,"trylock");
-    import.create(&game.threads[4],0,t_trylock,0,"trylock2");
-    import.create(&game.threads[5],0,t_cond,0,"cond");
-    import.create(&game.threads[6],0,t_sem,0,"sem");
-    import.create(&game.threads[7],0,t_sleep,0,"sleep");
-    import.create(&game.threads[8],0,t_once,0,"once");
-    import.create(&game.threads[9],0,t_once,0,"once2");
-    import.create(&game.threads[10],0,t_join,game.threads[0],"join");
-    import.create(&game.threads[11],0,t_abort,0,"abort");
+    import.create(&game.threads[0],0,t_spin,&game,"WorkerThread spin");
+    import.create(&game.threads[1],0,t_owner,0,"WorkerThread owner");
+    import.create(&game.threads[2],0,t_contend,0,"WorkerThread contend");
+    import.create(&game.threads[3],0,t_trylock,0,"WorkerThread trylock");
+    import.create(&game.threads[4],0,t_trylock,0,"WorkerThread trylock2");
+    import.create(&game.threads[5],0,t_cond,0,"WorkerThread cond");
+    import.create(&game.threads[6],0,t_sem,0,"WorkerThread sem");
+    import.create(&game.threads[7],0,t_sleep,0,"WorkerThread sleep");
+    import.create(&game.threads[8],0,t_once,0,"WorkerThread once");
+    import.create(&game.threads[9],0,t_once,0,"WorkerThread once2");
+    import.create(&game.threads[10],0,t_join,game.threads[0],"WorkerThread join");
+    import.create(&game.threads[11],0,t_abort,0,"WorkerThread abort");
     for(;;) ++sink; /* the main thread never calls an import again */
 }
 
@@ -70,6 +71,7 @@ static DWORD WINAPI loader(void *unused) {
     spartanport_jmp_buf leave;
     if(!spartanport_setjmp(leave)) {
         set_main(&leave);
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
         InterlockedExchange(&main_ready,1);
         guest_entry();
     }

@@ -129,6 +129,12 @@ void compat_sleep_ns(uint64_t ns) {
     else
         Sleep((DWORD)((ns + 999999) / 1000000));
 }
+/* The timer outlives its thread otherwise: one leaked handle per guest thread
+ * that ever slept, in every game session of an embedding host. */
+void compat_sleep_release_current(void) {
+    if (sleep_timer) CloseHandle(sleep_timer);
+    sleep_timer = NULL;
+}
 
 int compat_remove_tree(const char *path) {
     DWORD attributes = GetFileAttributesA(path);
