@@ -72,12 +72,16 @@ jobs:
           }
           function Invoke-Test([string]$Name) {
             if (!(Invoke-Build $Name)) { return }
-            $PSNativeCommandUseErrorActionPreference = $false
-            $out = & "xbox/.local/g0-link/$Name.exe" 2>&1 | Where-Object { "$_" -notmatch '^Runtime: (semaphore id|guest thread|save data)' } |
+            # A deadlock is a result too: stop it and report how far it got.
+            $exe = (Resolve-Path "xbox/.local/g0-link/$Name.exe").Path
+            $p = Start-Process -FilePath $exe -NoNewWindow -PassThru -RedirectStandardOutput "$Name.out" -RedirectStandardError "$Name.err"
+            $null = $p.Handle # keeps ExitCode readable
+            $code = 'timeout'
+            if ($p.WaitForExit(180000)) { $p.WaitForExit(); $code = $p.ExitCode } else { $p.Kill(); $p.WaitForExit(5000) | Out-Null }
+            $out = Get-Content "$Name.out","$Name.err" | Where-Object { $_ -notmatch '^Runtime: (semaphore id|guest thread|save data)' } |
               Select-Object -Last 40 | Out-String
-            $code = $LASTEXITCODE
             $text = ($out -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
-            if ($code) { Write-Host "::error title=$Name exit ${code}::$text"; $script:failed = $true; return }
+            if ($code -ne 0) { Write-Host "::error title=$Name exit ${code}::$text"; $script:failed = $true; return }
             Write-Host "::notice title=$Name passed::$text"
           }
           $env:PATH="$(Resolve-Path xbox/.local/deps/libwinpthread/bin);$env:PATH"
