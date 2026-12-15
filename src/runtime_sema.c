@@ -246,6 +246,22 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
     else if (count<=0 || count>s->maximum-s->count) result=ERR(22);
     else {
         s->count+=count; ++signaled;
+#ifdef GOW3_EMBEDDED_HOST
+        /* The terminal guest flag can be published before the coordinator
+         * acquires this registry lock. Cleanup may still signal, but it must
+         * not grant tokens to a pending waiter after observing that flag. */
+        if(sema_stop_requested || runtime_guest_stop_requested()) {
+            while(s->first) {
+                Waiter *w=s->first;
+                s->first=w->next;
+                w->result=ERR(85);
+                w->done=1;
+                notify_waiter(w);
+            }
+            pthread_mutex_unlock(&lock);
+            return 0;
+        }
+#endif
         Waiter **p=&s->first;
         while (*p) {
             Waiter *w=*p;

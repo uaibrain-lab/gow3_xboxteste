@@ -6,8 +6,12 @@
 #include <stdint.h>
 
 static volatile LONG stopping;
+/* Model a waiter which has not observed the newly published flag yet.
+ * The signalling thread must nevertheless cancel it, not grant a token. */
+static DWORD stop_observer;
 int runtime_guest_stop_requested(void) {
-    return InterlockedCompareExchange(&stopping,0,0)!=0;
+    return InterlockedCompareExchange(&stopping,0,0)!=0 &&
+           (!stop_observer || GetCurrentThreadId()==stop_observer);
 }
 void runtime_wait_begin(const char *kind,const char *object,const void *address,
                         const void *holder,uintptr_t caller) {
@@ -98,6 +102,23 @@ int main(void) {
         CHECK(poll_sema(fresh,1)==0);
         CHECK(delete_sema(fresh)==0);
     }
+    /* Deterministic publication race: only the signalling thread sees the
+     * terminal flag until the waiter joins. No coordinator stop yet. */
+    uint32_t race=0;
+    CHECK(create(&race,"terminal signal",1,0,2,NULL)==0);
+    stop_observer=GetCurrentThreadId();
+    Job pending={race,99,0,0};
+    HANDLE worker=CreateThread(NULL,0,waiter,&pending,0,NULL);
+    CHECK(worker && enrolled(race));
+    InterlockedExchange(&stopping,1);
+    CHECK(signal_sema(race,1)==0);
+    CHECK(joined(worker) && (uint32_t)pending.result==0x80020055u);
+    CHECK(!runtime_sema_release_quiescent());
+    CHECK(runtime_sema_request_stop());
+    CHECK(runtime_sema_release_quiescent());
+    CHECK(runtime_sema_reset_quiescent());
+    InterlockedExchange(&stopping,0);
+    stop_observer=0;
     puts("PASS: embedded semaphore wake, timeout, delete, flag-only stop and rearm");
     return 0;
 }
