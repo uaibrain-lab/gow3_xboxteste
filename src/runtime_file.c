@@ -50,7 +50,7 @@ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 typedef struct { int used, host, writable, stop_mutation; Listing *dir; size_t position; char path[512]; } File;
-typedef struct { char guest[64]; char host[768]; int read_only, save_transaction, dirty_lease; } Mount;
+typedef struct { char guest[64]; char host[768]; int read_only, save_transaction, dirty_lease, publishing; } Mount;
 static File files[MAX_FILES];
 static unsigned char file_reserved[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
@@ -145,7 +145,14 @@ static int mount_access_impl(const char *guest,const char *host,int read_only,in
     return 0;
 }
 int runtime_file_mount_access(const char *guest,const char *host,int read_only) {
-    return mount_access_impl(guest,host,read_only,0,0);
+#ifdef GOW3_EMBEDDED_HOST
+    AcquireSRWLockExclusive(&mount_lifetime);
+#endif
+    int result=mount_access_impl(guest,host,read_only,0,0);
+#ifdef GOW3_EMBEDDED_HOST
+    ReleaseSRWLockExclusive(&mount_lifetime);
+#endif
+    return result;
 }
 #ifdef GOW3_EMBEDDED_HOST
 int runtime_file_mount_save(const char *guest,const char *host,int read_only,int created) {
@@ -155,6 +162,7 @@ int runtime_file_mount_save(const char *guest,const char *host,int read_only,int
     return result;
 }
 static int mark_mount_dirty_locked(Mount *m) {
+    if(m->publishing) return EBUSY;
     if(m->read_only) return EROFS;
     if(m->save_transaction && !m->dirty_lease) {
         if(!runtime_stop_begin_mutation()) return ECANCELED;
@@ -196,7 +204,22 @@ int runtime_file_unmount_save(const char *guest,int (*publish)(void *),void *con
 #ifdef GOW3_UWP
         if(!result && durable_close_failed) result=EIO;
 #endif
-        if(!result && m->dirty_lease && publish && !publish(context)) result=EIO;
+        if(!result && m->dirty_lease) {
+            if(!publish) result=EIO;
+            else {
+                /* All mount table writers take mount_lifetime exclusively.
+                 * Keep the dirty lease and stable slot while flushing the
+                 * generation, but let independent FD operations progress.
+                 * Direct read-only translations also reject this mount
+                 * until publication completes. */
+                m->publishing=1;
+                pthread_mutex_unlock(&lock);
+                int published=publish(context);
+                pthread_mutex_lock(&lock);
+                m->publishing=0;
+                if(!published) result=EIO;
+            }
+        }
         if(!result) {
             if(m->dirty_lease) runtime_stop_end_mutation();
             *m=mounts[--mount_count];
@@ -209,6 +232,9 @@ int runtime_file_unmount_save(const char *guest,int (*publish)(void *),void *con
 }
 #endif
 void runtime_file_unmount(const char *guest) {
+#ifdef GOW3_EMBEDDED_HOST
+    AcquireSRWLockExclusive(&mount_lifetime);
+#endif
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
 #ifdef GOW3_EMBEDDED_HOST
@@ -217,6 +243,9 @@ void runtime_file_unmount(const char *guest) {
         mounts[i]=mounts[--mount_count]; break;
     }
     pthread_mutex_unlock(&lock);
+#ifdef GOW3_EMBEDDED_HOST
+    ReleaseSRWLockExclusive(&mount_lifetime);
+#endif
 }
 static char user_root[512]="user";
 const char *runtime_file_user_dir(void) { return user_root; }
@@ -256,6 +285,7 @@ static int translate_access(const char *guest,char *out,size_t size,int mutation
     }
     int result=0;
     if (!m) result=ENOENT;
+    else if(m->publishing) result=EBUSY;
     else if(mutation && m->read_only) result=EROFS;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
 #ifdef GOW3_EMBEDDED_HOST
@@ -508,13 +538,24 @@ static int64_t fd_close_serialized(int fd) {
 /* After all guest and HLE file users have stopped. Do not close host stdio.
  * Keep failure sticky; the caller must not announce a clean library return. */
 int runtime_file_shutdown_quiescent(void) {
+#ifdef GOW3_EMBEDDED_HOST
+    /* A pending generation publish or path operation is not quiescent.
+     * Never wait behind it while holding the release coordinator. */
+    if(!TryAcquireSRWLockExclusive(&mount_lifetime)) return 0;
+#endif
     pthread_mutex_lock(&lock);
     for (int fd=3;fd<MAX_FILES;++fd) {
         if(file_reserved[fd]
 #ifdef GOW3_EMBEDDED_HOST
            || file_closing[fd]
 #endif
-        ) { pthread_mutex_unlock(&lock); return 0; }
+        ) {
+            pthread_mutex_unlock(&lock);
+#ifdef GOW3_EMBEDDED_HOST
+            ReleaseSRWLockExclusive(&mount_lifetime);
+#endif
+            return 0;
+        }
     }
     for (int fd=3;fd<MAX_FILES;++fd) {
         File *f=&files[fd];
@@ -540,6 +581,9 @@ int runtime_file_shutdown_quiescent(void) {
         snprintf(user_root,sizeof(user_root),"user");
     }
     pthread_mutex_unlock(&lock);
+#ifdef GOW3_EMBEDDED_HOST
+    ReleaseSRWLockExclusive(&mount_lifetime);
+#endif
     return ok;
 }
 #endif
