@@ -22,6 +22,9 @@ static int uwp_swap_eviction_failed;
 static pthread_mutex_t uwp_pager_lock=PTHREAD_MUTEX_INITIALIZER;
 #ifdef GOW3_EMBEDDED_HOST
 static HANDLE uwp_pager_native;
+/* A failed native close is ambiguous: never wait on or close that value
+ * again. Keep the pager ownership gate closed until process teardown. */
+static int uwp_pager_close_failed;
 #else
 static pthread_t uwp_pager_thread;
 #endif
@@ -34,9 +37,19 @@ static uint64_t uwp_swap_hash(const void *data) {
     for(size_t i=0;i<PAGE/sizeof(*words);++i) hash=(hash^words[i])*UINT64_C(0x100000001b3);
     return hash;
 }
+static int uwp_swap_ready(void) {
+    return uwp_swap_file!=INVALID_HANDLE_VALUE && uwp_swap_section &&
+           uwp_swap_alias && uwp_swap_frames;
+}
 static int uwp_swap_open(void) {
-    if(uwp_swap_section) return 1;
+    if(uwp_swap_ready()) return 1;
     if(uwp_swap_disabled) return 0;
+    /* Do not overwrite an incompletely initialized resource set. */
+    if(uwp_swap_file!=INVALID_HANDLE_VALUE || uwp_swap_section ||
+       uwp_swap_alias || uwp_swap_frames) {
+        uwp_swap_disabled=1;
+        return 0;
+    }
     const char *path=getenv("SPARTAN_UWP_SWAP_FILE");
     if(!path||!*path) return 0;
     wchar_t wide[32768];
@@ -60,12 +73,10 @@ static int uwp_swap_open(void) {
     return 1;
 failed:
     printf("UWP swap: unavailable, error %lu\n",GetLastError());
-    if(uwp_swap_alias) UnmapViewOfFile(uwp_swap_alias);
-    if(uwp_swap_section) CloseHandle(uwp_swap_section);
-    free(uwp_swap_frames);
-    uwp_swap_alias=uwp_swap_frames=NULL; uwp_swap_section=NULL;
-    if(uwp_swap_file!=INVALID_HANDLE_VALUE) CloseHandle(uwp_swap_file);
-    uwp_swap_file=INVALID_HANDLE_VALUE; uwp_swap_disabled=1;
+    /* No swap page was published. Leave every acquired handle/view tracked
+     * for the checked terminal release, instead of losing ownership when
+     * an unchecked CloseHandle/UnmapViewOfFile fails during rollback. */
+    uwp_swap_disabled=1;
     return 0;
 }
 static int uwp_swap_transfer(uint64_t physical,void *data,int write) {
@@ -182,10 +193,11 @@ static int uwp_swap_view_room(UwpPage *exclude) {
     return uwp_swap_frame_count<uwp_swap_view_limit;
 }
 static unsigned char *uwp_swap_bytes(uint64_t offset) {
+    if(!uwp_swap_ready()) return NULL;
     UwpPhysical *physical=&uwp_physical[offset/PAGE];
     if(!physical->frame) {
         UwpPage *page=uwp_page(physical->owner);
-        if(!uwp_swap_section || !uwp_swap_view_room(page)) return NULL;
+        if(!uwp_swap_view_room(page)) return NULL;
         uint64_t frame=0;
         while(frame<uwp_swap_view_limit && uwp_swap_frames[frame]) ++frame;
         if(frame==uwp_swap_view_limit) return NULL;
@@ -409,10 +421,16 @@ int runtime_memory_stop_paging(void) {
 #ifdef GOW3_EMBEDDED_HOST
         // Do not block the release coordinator inside an unbounded join.
         // The native handle stays owned until OS exit, including TLS cleanup.
-        DWORD status=WaitForSingleObject(uwp_pager_native,0);
-        if(status==WAIT_TIMEOUT) error=EBUSY;
-        else if(status!=WAIT_OBJECT_0 || !CloseHandle(uwp_pager_native)) error=EIO;
-        else { uwp_pager_native=NULL; uwp_swap_started=0; }
+        if(uwp_pager_close_failed) error=EIO;
+        else {
+            DWORD status=WaitForSingleObject(uwp_pager_native,0);
+            if(status==WAIT_TIMEOUT) error=EBUSY;
+            else if(status!=WAIT_OBJECT_0) error=EIO;
+            else if(!CloseHandle(uwp_pager_native)) {
+                uwp_pager_close_failed=1;
+                error=EIO;
+            } else { uwp_pager_native=NULL; uwp_swap_started=0; }
+        }
 #else
         error=pthread_join(uwp_pager_thread,NULL);
         if(!error) uwp_swap_started=0;
