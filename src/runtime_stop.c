@@ -28,6 +28,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #ifndef CONTEXT_EXCEPTION_REQUEST
 #define CONTEXT_EXCEPTION_REQUEST 0x40000000L
 #endif
@@ -82,6 +83,35 @@ int runtime_stop_register_exec(void *base,size_t size) {
 static int guest_pc_locked(uintptr_t pc) {
     for(size_t i=0;i<range_count;++i) if(pc>=ranges[i].begin && pc<ranges[i].end) return 1;
     return 0;
+}
+
+/* ---- import gates ---- */
+/* Arguments, the vararg count in AL and the target in R11 survive the call. */
+void spartanport_import_stopped(void);
+__asm__(".text\n.globl spartanport_import_stopped\nspartanport_import_stopped:\n"
+        " pushq %rdi\n pushq %rsi\n pushq %rdx\n pushq %rcx\n pushq %r8\n pushq %r9\n"
+        " pushq %rax\n pushq %r10\n pushq %r11\n subq $128,%rsp\n"
+        " movaps %xmm0,(%rsp)\n movaps %xmm1,16(%rsp)\n movaps %xmm2,32(%rsp)\n movaps %xmm3,48(%rsp)\n"
+        " movaps %xmm4,64(%rsp)\n movaps %xmm5,80(%rsp)\n movaps %xmm6,96(%rsp)\n movaps %xmm7,112(%rsp)\n"
+        " cld\n callq spartanport_import_stop_poll\n"
+        " movaps (%rsp),%xmm0\n movaps 16(%rsp),%xmm1\n movaps 32(%rsp),%xmm2\n movaps 48(%rsp),%xmm3\n"
+        " movaps 64(%rsp),%xmm4\n movaps 80(%rsp),%xmm5\n movaps 96(%rsp),%xmm6\n movaps 112(%rsp),%xmm7\n"
+        " addq $128,%rsp\n popq %r11\n popq %r10\n popq %rax\n"
+        " popq %r9\n popq %r8\n popq %rcx\n popq %rdx\n popq %rsi\n popq %rdi\n jmpq *%r11\n");
+__attribute__((used)) ABI void spartanport_import_stop_poll(void) { runtime_guest_stop_poll_safe(); }
+void runtime_stop_write_import_gate(unsigned char gate[RUNTIME_STOP_GATE_SIZE],const void *target,const int *stop_flag) {
+    static const unsigned char code[]={
+        0x49,0xbb,0,0,0,0,0,0,0,0,       /*  0: movabs r11,stop_flag */
+        0x41,0x83,0x3b,0x00,             /* 10: cmp dword [r11],0 */
+        0x49,0xbb,0,0,0,0,0,0,0,0,       /* 14: movabs r11,target */
+        0x75,0x03,                       /* 24: jne 29 */
+        0x41,0xff,0xe3,                  /* 26: jmp r11 */
+        0xff,0x25,0,0,0,0,0,0,0,0,0,0,0,0 /* 29: jmp [rip]; address */
+    };
+    void (*stopped)(void)=spartanport_import_stopped;
+    memset(gate,0xcc,RUNTIME_STOP_GATE_SIZE);
+    memcpy(gate,code,sizeof(code));
+    memcpy(gate+2,&stop_flag,8); memcpy(gate+16,&target,8); memcpy(gate+35,&stopped,8);
 }
 
 /* ---- guest threads ---- */
@@ -231,8 +261,23 @@ int runtime_stop_evict_guest(unsigned budget_ms) {
     const int priority=GetThreadPriority(me);
     SetThreadPriority(me,THREAD_PRIORITY_TIME_CRITICAL);
     const ULONGLONG end=GetTickCount64()+budget_ms;
+    LARGE_INTEGER frequency,began,now;
+    QueryPerformanceFrequency(&frequency);
     int done;
-    while(!(done=evict_pass()) && GetTickCount64()<end) Sleep(1);
+    for(;;) {
+        /* A guest loop around a short import is almost always found in host
+         * code, where it is left alone, so it takes many looks to catch it in
+         * its own. One look per Sleep (up to 16 ms) made that take seconds. */
+        QueryPerformanceCounter(&began);
+        do {
+            done=evict_pass();
+            if(done) break;
+            SwitchToThread();
+            QueryPerformanceCounter(&now);
+        } while(now.QuadPart-began.QuadPart<frequency.QuadPart/100);
+        if(done || GetTickCount64()>=end) break;
+        Sleep(1);
+    }
     if(priority!=THREAD_PRIORITY_ERROR_RETURN) SetThreadPriority(me,priority);
     return done;
 }

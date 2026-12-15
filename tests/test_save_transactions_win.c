@@ -5,6 +5,7 @@
 
 static volatile LONG stopped;
 int runtime_guest_stop_requested(void) { return InterlockedCompareExchange(&stopped,0,0)!=0; }
+void runtime_guest_stop_poll_safe(void) {}
 int runtime_request_guest_stop(void) { InterlockedExchange(&stopped,1); return 1; }
 __thread sigjmp_buf *runtime_fault_recover;
 int runtime_memory_fault_boundary_safe(void) { return 1; }

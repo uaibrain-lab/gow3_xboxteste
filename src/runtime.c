@@ -79,6 +79,7 @@ int runtime_guest_exit_status(int *status) {
     if (status) *status=guest_exit_status_value;
     return 1;
 }
+const int *runtime_guest_stop_flag(void) { return &guest_stop_requested; }
 int runtime_guest_stop_requested(void) {
     return __atomic_load_n(&guest_stop_requested,__ATOMIC_ACQUIRE);
 }

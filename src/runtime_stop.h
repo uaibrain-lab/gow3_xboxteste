@@ -16,8 +16,16 @@ void runtime_stop_end_mutation(void);
  * and hook stubs). Every other address is host code. */
 int runtime_stop_register_exec(void *base,size_t size);
 
+/* Writes the guest's entry to one host import: jump to target, unless the stop
+ * flag is set. Then the thread leaves through runtime_guest_stop_poll_safe
+ * before any host frame exists; if it may not, the import runs as usual.
+ * Without it a loop around a short import is nearly always seen in host code. */
+void runtime_guest_stop_poll_safe(void);
+enum { RUNTIME_STOP_GATE_SIZE=64 };
+void runtime_stop_write_import_gate(unsigned char gate[RUNTIME_STOP_GATE_SIZE],const void *target,const int *stop_flag);
+
 /* One record per native thread that can run guest code. Each field is written
- * by the owning thread only, except the last line; the coordinator reads them while it is
+ * by the owning thread only, except the last line. The coordinator reads them while it is
  * paused inside guest code, where they cannot change. */
 typedef struct RuntimeStopThread {
     void *native;                        /* owned handle, closed by leave */

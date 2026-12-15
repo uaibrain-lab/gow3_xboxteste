@@ -12,6 +12,8 @@ __thread sigjmp_buf *runtime_fault_recover;
 int runtime_guest_stop_requested(void) { return InterlockedCompareExchange(&stopped,0,0)!=0; }
 int runtime_request_guest_stop(void) { InterlockedExchange(&stopped,1); return 1; }
 
+static void leave_if_stopped(void);
+void runtime_guest_stop_poll_safe(void) { leave_if_stopped(); }
 enum { SPIN, CROSS_PAGE, CALL_HOST, DIRTY_STATE, HOST_WAIT, NESTED, UNARMED, KINDS };
 static unsigned char *code;
 static volatile LONG64 host_calls;
@@ -34,7 +36,8 @@ static void build_code(void) {
     memset(code,0xcc,16384);
     code[0]=0xeb; code[1]=0xfe;
     code[4095]=0xeb; code[4096]=0xfe; /* the instruction spans two pages */
-    emit_call_loop(code+256,(void *)guest_import,0);
+    runtime_stop_write_import_gate(code+1024,(void *)guest_import,(const int *)&stopped);
+    emit_call_loop(code+256,code+1024,0); /* as the loader binds every import */
     /* std; fld1 x3; spin: direction flag and x87 stack must not leak */
     const unsigned char dirty[]={0xfd,0xd9,0xe8,0xd9,0xe8,0xd9,0xe8,0xeb,0xfe};
     memcpy(code+512,dirty,sizeof(dirty));
@@ -58,6 +61,8 @@ typedef struct {
     volatile LONG running,callback_left,entry_left,bad_state;
     Gow3GuestBoundary boundary;
 } Worker;
+static __thread unsigned long long *own_entry;
+static void leave_if_stopped(void) { if(own_entry) spartanport_longjmp(own_entry,1); }
 /* A host function that calls the guest while it owns a lock. */
 static __attribute__((noinline)) void callback_owner(Worker *w) {
     EnterCriticalSection(&w->host_lock);
@@ -81,6 +86,7 @@ static DWORD WINAPI worker(void *argument) {
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
     if(!spartanport_setjmp(w->entry)) {
         runtime_stop_set_entry(w->entry);
+        own_entry=w->entry;
         if(w->kind>=NESTED) {
             callback_owner(w);
             loop[SPIN](); /* back in the outer guest code, stop already set */

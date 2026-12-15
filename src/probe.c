@@ -1341,11 +1341,12 @@ int main(int argc, char **argv) {
         if (spartanportgpu_init(&gpu)) fail("GPU initialization failed");
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,spartanportgpu_symbol_count());
     }
-    unsigned char *traps = allocate(round_page((import_count + 1) * 32));
+    enum { TRAP = 64 }; /* also an import gate, RUNTIME_STOP_GATE_SIZE */
+    unsigned char *traps = allocate(round_page((import_count + 1) * TRAP));
     unsigned char *data_traps = allocate((import_count + 1) * page_size);
     protect(data_traps, (import_count + 1) * page_size, 0);
     for (uint64_t i = 0; i < import_count; ++i) {
-        unsigned char *t = traps + i * 32;
+        unsigned char *t = traps + i * TRAP;
         /* SysV: mov edi, index; movabs rax, handler; jmp rax. No fake return values. */
         uint32_t index = (uint32_t)i;
         uintptr_t handler = (uintptr_t)unresolved;
@@ -1356,10 +1357,16 @@ int main(int argc, char **argv) {
     }
     for (uint64_t i = 0; i < nr; ++i) {
         uintptr_t value = relocs[i].kind == 2 ? (uintptr_t)(data_traps + page_size * relocs[i].value + relocs[i].addend)
-                        : relocs[i].kind == 1 ? (uintptr_t)(traps + 32 * relocs[i].value)
+                        : relocs[i].kind == 1 ? (uintptr_t)(traps + TRAP * relocs[i].value)
                         : (uintptr_t)image + relocs[i].value;
         if (relocs[i].kind) {
             uintptr_t resolved = runtime_resolve(names[relocs[i].value], relocs[i].kind == 2);
+#ifdef GOW3_EMBEDDED_HOST
+            /* A resolved function keeps its trap slot as value: the slot becomes its gate. */
+            if (resolved && relocs[i].kind == 1 && !relocs[i].addend)
+                runtime_stop_write_import_gate(traps + TRAP * relocs[i].value,(const void *)resolved,runtime_guest_stop_flag());
+            else
+#endif
             if (resolved) value = resolved + relocs[i].addend;
             else if (native_libc && bindings[relocs[i].value]) {
                 uint64_t address=bindings[relocs[i].value];
@@ -1428,7 +1435,7 @@ int main(int argc, char **argv) {
         protect(stubs, stub_area, 5);
     }
     runtime_set_report_hook(loader_report_hook);
-    protect(traps, round_page((import_count + 1) * 32), 5);
+    protect(traps, round_page((import_count + 1) * TRAP), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;
     for (uint64_t i = 0; i < ns; ++i) {

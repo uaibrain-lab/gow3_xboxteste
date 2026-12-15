@@ -58,6 +58,8 @@ static GUEST void *guest_asset(Game *g) { /* every word must survive being paged
     g->report->verified=1;
     for(;;) {}
 }
+/* Nearly always inside the host, which never looks at the stop flag here. */
+static GUEST void *guest_import_loop(Game *g) { for(;;) g->import[I_DMEM_SIZE](); }
 static GUEST void *guest_memory(Game *g) {
     for(uint64_t i=0;;i+=512) {
         if(g->flexible[i%(2u<<20)]!=~(i%(2u<<20))) g->report->error=20;
@@ -109,6 +111,7 @@ static GUEST void guest_main(Game *g) {
     g->import[I_CREATE](&g->thread[0],(void *)0,guest_spin,g,g->name);
     g->import[I_CREATE](&g->thread[1],(void *)0,guest_memory,g,g->name);
     g->import[I_CREATE](&g->thread[2],(void *)0,guest_contend,g,g->name);
+    g->import[I_CREATE](&g->thread[5],(void *)0,guest_import_loop,g,g->name);
     g->import[I_CREATE](&g->thread[4],(void *)0,guest_asset,g,g->name);
     if(g->mode==CRASH || g->mode==CRASH_IN_SAVE) g->import[I_CREATE](&g->thread[3],(void *)0,guest_crash,g,g->name);
     r->ready=1;

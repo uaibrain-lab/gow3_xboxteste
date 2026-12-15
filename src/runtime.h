@@ -87,6 +87,7 @@ int runtime_guest_stop_requested(void);
 /* Only direct guest leaf imports, after all native wait/lock scopes end.
  * Returns if stop is not terminal or this thread has no proven boundary. */
 void runtime_guest_stop_poll_safe(void);
+const int *runtime_guest_stop_flag(void);
 /* Explicit nonreturning guest exit only. Never called by the host's asynchronous stop request. */
 __attribute__((noreturn)) void runtime_guest_process_exit(int status);
 /* Dedicated loader-owned native entry boundary. Returns only when not armed on this thread. */
