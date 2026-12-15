@@ -78,7 +78,7 @@ jobs:
             $null = $p.Handle # keeps ExitCode readable
             $code = 'timeout'
             if ($p.WaitForExit(180000)) { $p.WaitForExit(); $code = $p.ExitCode } else { $p.Kill(); $p.WaitForExit(5000) | Out-Null }
-            $out = Get-Content "$Name.out","$Name.err" | Where-Object { $_ -notmatch '^Runtime: (semaphore id|guest thread|save data)' } |
+            $out = Get-Content "$Name.out","$Name.err" | Where-Object { $_ -notmatch '^Runtime: (semaphore id|guest thread|save data|direct allocation|mapped)' } |
               Select-Object -Last 40 | Out-String
             if (!$out.Trim()) { $out = '(no output)' }
             $text = ($out -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
@@ -91,6 +91,7 @@ jobs:
           Invoke-Test gow3-session-cycle-test
           Invoke-Test gow3-save-transactions-test
           Invoke-Test gow3-sema-embedded-test
+          Invoke-Test gow3-loader-boot-test
           if (!(Invoke-Build gow3_uwp)) { exit 1 }
           $dll = Get-Item xbox/.local/g0-link/uaibrain_gow3_embedded.dll
           dumpbin /exports $dll.FullName

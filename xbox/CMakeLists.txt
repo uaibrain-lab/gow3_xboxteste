@@ -89,6 +89,16 @@ if(GOW3_EMBEDDED_HOST)
             "${S}/runtime_rwlock.c" "${S}/runtime_sema.c" "${S}/runtime_kernel.c" "${S}/runtime_stop.c" "${S}/compat_win.c" platform/runtime_compat.c)
   gow3_embedded_test(gow3-save-transactions-test DEFINITIONS GOW3_UWP
     SOURCES "${GOW3_ROOT}/tests/test_save_transactions_win.c" "${S}/runtime_file.c" "${S}/runtime_stop.c" "${S}/compat_win.c" platform/runtime_compat.c)
+  # Boots a synthetic game through the production loader and guest memory. Its
+  # guest code is copied out of the executable, so it must be self-contained.
+  gow3_embedded_test(gow3-loader-boot-test DEFINITIONS GOW3_UWP
+    SOURCES "${GOW3_ROOT}/tests/test_loader_boot_win.c" "${S}/runtime.c" "${S}/runtime_thread.c" "${S}/runtime_mutex.c"
+            "${S}/runtime_rwlock.c" "${S}/runtime_sema.c" "${S}/runtime_kernel.c" "${S}/runtime_stop.c" "${S}/runtime_memory.c"
+            "${S}/runtime_file.c" "${S}/runtime_savedata.c" "${S}/runtime_content.c" "${S}/runtime_services.c" "${S}/runtime_rtc.c"
+            "${S}/runtime_time.c" "${S}/compat_win.c" "${S}/cpu_check.c" "${S}/isa_emulate.c" "${S}/isa_rewrite.c" "${S}/probe.c"
+            platform/runtime_compat.c)
+  target_compile_options(gow3-loader-boot-test PRIVATE /GS- /clang:-fno-jump-tables)
+  target_link_libraries(gow3-loader-boot-test PRIVATE ws2_32)
   add_executable(gow3-sema-embedded-test EXCLUDE_FROM_ALL
     "${GOW3_ROOT}/tests/test_sema_embedded_win.c" "${GOW3_ROOT}/src/runtime_sema.c")
   target_include_directories(gow3-sema-embedded-test PRIVATE "${GOW3_ROOT}/src" platform platform/compat "${GOW3_PTHREAD}/include")
