@@ -1065,7 +1065,12 @@ __thread sigjmp_buf *runtime_fault_recover;
 /* The diagnostic worker is owned by the runtime rather than the process.
  * Its copy of the path must outlive environment changes during host teardown. */
 static pthread_mutex_t toggle_lifecycle_lock=PTHREAD_MUTEX_INITIALIZER;
+#ifdef GOW3_EMBEDDED_HOST
+static HANDLE toggle_native;
+static int toggle_native_failed;
+#else
 static pthread_t toggle_thread;
+#endif
 static int toggle_running, toggle_stop, toggle_closed;
 static char *toggle_path;
 static void *toggle_watcher(void *path) {
@@ -1086,15 +1091,35 @@ static void *toggle_watcher(void *path) {
     }
     return NULL;
 }
+#ifdef GOW3_EMBEDDED_HOST
+static DWORD WINAPI toggle_watcher_entry(void *path) {
+    toggle_watcher(path);
+    return 0;
+}
+#endif
 /* Call after the GPU hook registration producers have quiesced. A failed
- * join leaves admission closed and ownership intact; never free a live path. */
+ * join leaves admission closed and ownership intact; never free a live path.
+ * Embedded release polls native thread exit, including OS TLS cleanup. */
 int runtime_memory_stop_toggle_watcher(void) {
     pthread_mutex_lock(&toggle_lifecycle_lock);
     toggle_closed=1;
     __atomic_store_n(&toggle_stop,1,__ATOMIC_RELEASE);
     int result=0;
     if (toggle_running) {
+#ifdef GOW3_EMBEDDED_HOST
+        if(toggle_native_failed) result=EIO;
+        else {
+            DWORD status=WaitForSingleObject(toggle_native,0);
+            if(status==WAIT_TIMEOUT) result=EBUSY;
+            else if(status!=WAIT_OBJECT_0 || !CloseHandle(toggle_native)) {
+                /* Do not reuse an ambiguously failed native handle. */
+                toggle_native_failed=1;
+                result=EIO;
+            } else toggle_native=NULL;
+        }
+#else
         result=pthread_join(toggle_thread,NULL);
+#endif
         if (!result) {
             toggle_running=0;
             free(toggle_path);
@@ -1110,6 +1135,10 @@ int runtime_memory_stop_toggle_watcher(void) {
 int runtime_memory_reset_toggle_watcher(void) {
     pthread_mutex_lock(&toggle_lifecycle_lock);
     int result=toggle_running ? EBUSY : 0;
+#ifdef GOW3_EMBEDDED_HOST
+    if(toggle_native_failed) result=EIO;
+    else if(!toggle_closed || toggle_native || toggle_path) result=EBUSY;
+#endif
     if (!result) {
         toggle_closed=0;
         __atomic_store_n(&toggle_stop,0,__ATOMIC_RELEASE);
@@ -1130,7 +1159,12 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
         if (toggle_path) {
             memcpy(toggle_path,toggles,length);
             __atomic_store_n(&toggle_stop,0,__ATOMIC_RELEASE);
+#ifdef GOW3_EMBEDDED_HOST
+            toggle_native=CreateThread(NULL,0,toggle_watcher_entry,toggle_path,0,NULL);
+            if(toggle_native) toggle_running=1;
+#else
             if (!pthread_create(&toggle_thread,NULL,toggle_watcher,toggle_path)) toggle_running=1;
+#endif
             else { free(toggle_path); toggle_path=NULL; }
         }
     }
@@ -1208,6 +1242,7 @@ int runtime_memory_reset_guest_windows_quiescent(void) {
     write_lock();
     uwp_commit_acquire();
     int ok=uwp_windows_state==UWP_WINDOWS_RELEASED &&
+           !uwp_release_native_failed &&
            !uwp_release_page_cursor && !uwp_release_reservation_cursor &&
            !uwp_release_subpage_cursor && !uwp_release_until &&
            uwp_pager_closed && !uwp_swap_started &&

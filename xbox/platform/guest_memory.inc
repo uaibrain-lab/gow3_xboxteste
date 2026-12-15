@@ -656,7 +656,11 @@ static enum { UWP_WINDOWS_ACTIVE, UWP_WINDOWS_RELEASING, UWP_WINDOWS_RELEASED } 
 static size_t uwp_release_page_cursor,uwp_release_reservation_cursor;
 static unsigned uwp_release_subpage_cursor;
 static uintptr_t uwp_release_until;
+/* Unlike a tracked successful release, an ambiguous native failure cannot
+ * authorize another close on a potentially recycled handle or view. */
+static int uwp_release_native_failed;
 static int uwp_release_windows(void) {
+    if(uwp_release_native_failed) return 0;
     if(uwp_windows_state==UWP_WINDOWS_RELEASED) return 1;
     if(uwp_windows_state==UWP_WINDOWS_ACTIVE) {
         uwp_release_page_cursor=uwp_release_reservation_cursor=0;
@@ -711,20 +715,20 @@ static int uwp_release_windows(void) {
         free(physical->saved);
         physical->saved=NULL;
         if(physical->section) {
-            if(!CloseHandle(physical->section)) return 0;
+            if(!CloseHandle(physical->section)) { uwp_release_native_failed=1; return 0; }
             physical->section=NULL;
         }
     }
     if(uwp_swap_alias) {
-        if(!UnmapViewOfFile(uwp_swap_alias)) return 0;
+        if(!UnmapViewOfFile(uwp_swap_alias)) { uwp_release_native_failed=1; return 0; }
         uwp_swap_alias=NULL;
     }
     if(uwp_swap_section) {
-        if(!CloseHandle(uwp_swap_section)) return 0;
+        if(!CloseHandle(uwp_swap_section)) { uwp_release_native_failed=1; return 0; }
         uwp_swap_section=NULL;
     }
     if(uwp_swap_file!=INVALID_HANDLE_VALUE) {
-        if(!CloseHandle(uwp_swap_file)) return 0;
+        if(!CloseHandle(uwp_swap_file)) { uwp_release_native_failed=1; return 0; }
         uwp_swap_file=INVALID_HANDLE_VALUE;
     }
     free(uwp_swap_frames); uwp_swap_frames=NULL;
