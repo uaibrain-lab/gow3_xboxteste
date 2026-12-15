@@ -6,6 +6,18 @@
 #include <stdint.h>
 
 static volatile LONG stopping;
+#ifdef GOW3_SEMA_TEST_CLOSE_EVENT
+static volatile LONG fail_next_event_close;
+static HANDLE failed_event;
+BOOL gow3_sema_test_close_event(HANDLE event) {
+    if(InterlockedExchange(&fail_next_event_close,0)) {
+        failed_event=event; /* Keep the actual event open until checks finish. */
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return CloseHandle(event);
+}
+#endif
 /* Model a waiter which has not observed the newly published flag yet.
  * The signalling thread must nevertheless cancel it, not grant a token. */
 static DWORD stop_observer;
@@ -119,6 +131,33 @@ int main(void) {
     CHECK(runtime_sema_reset_quiescent());
     InterlockedExchange(&stopping,0);
     stop_observer=0;
-    puts("PASS: embedded semaphore wake, timeout, delete, flag-only stop and rearm");
+#ifdef GOW3_SEMA_TEST_CLOSE_EVENT
+    /* Last scenario: poison is intentionally irreversible in this process.
+     * The injected failure applies to the module event, not the test thread. */
+    uint32_t poison=0, denied=0;
+    CHECK(create(&poison,"close failure",1,0,2,NULL)==0);
+    Job closing={poison,99,0,0};
+    worker=CreateThread(NULL,0,waiter,&closing,0,NULL);
+    CHECK(worker && enrolled(poison));
+    InterlockedExchange(&fail_next_event_close,1);
+    CHECK(signal_sema(poison,1)==0 && joined(worker));
+    CHECK(closing.result==0 && failed_event!=NULL);
+    CHECK(runtime_sema_waiters(poison)==0);
+    /* No further wait or create may claim success after a lost native close.
+     * The completed token acquisition remains successful, not rolled back. */
+    CHECK((uint32_t)create(&denied,"denied",1,0,1,NULL)==0x80020005u);
+    CHECK(denied==0);
+    CHECK((uint32_t)poll_sema(poison,1)==0x80020005u);
+    CHECK(signal_sema(poison,1)==0 && delete_sema(poison)==0);
+    CHECK(runtime_sema_request_stop());
+    CHECK(!runtime_sema_release_quiescent());
+    CHECK(!runtime_sema_reset_quiescent());
+    /* Only the fixture knows the handle was deliberately kept open.
+     * Production must never retry an ambiguously failed close blindly. */
+    CHECK(CloseHandle(failed_event));
+    CHECK(!runtime_sema_release_quiescent());
+    CHECK(!runtime_sema_reset_quiescent());
+#endif
+    puts("PASS: embedded semaphore wake, timeout, delete, flag-only stop, rearm and close failure");
     return 0;
 }

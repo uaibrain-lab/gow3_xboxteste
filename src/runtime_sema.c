@@ -10,6 +10,13 @@
 #include <time.h>
 #ifdef GOW3_EMBEDDED_HOST
 #include <windows.h>
+#ifdef GOW3_SEMA_TEST_CLOSE_EVENT
+/* Only the standalone fixture supplies this seam, never the embedded DLL. */
+extern BOOL gow3_sema_test_close_event(HANDLE event);
+#define SEMA_CLOSE_EVENT(event) gow3_sema_test_close_event(event)
+#else
+#define SEMA_CLOSE_EVENT(event) CloseHandle(event)
+#endif
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 typedef struct Waiter {
@@ -101,6 +108,9 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
 #ifdef GOW3_UWP
 #ifdef GOW3_EMBEDDED_HOST
     if (runtime_guest_stop_requested()) { pthread_mutex_unlock(&lock); free(s); return ERR(85); }
+    /* A failed native event close poisons reuse. Do not admit more objects
+     * into this session, even before the coordinator publishes stop. */
+    if (sema_cleanup_failed) { pthread_mutex_unlock(&lock); free(s); return ERR(5); }
 #endif
     if (sema_stop_requested) { pthread_mutex_unlock(&lock); free(s); return ERR(85); }
 #endif
@@ -121,6 +131,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
 #ifdef GOW3_UWP
 #ifdef GOW3_EMBEDDED_HOST
     else if (runtime_guest_stop_requested()) result=ERR(85);
+    else if (sema_cleanup_failed) result=ERR(5);
 #endif
     else if (sema_stop_requested) result=ERR(85);
 #endif
@@ -213,7 +224,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
 #endif
         }
 #ifdef GOW3_EMBEDDED_HOST
-        if(!CloseHandle(w.event)) {
+        if(!SEMA_CLOSE_EVENT(w.event)) {
             sema_cleanup_failed=1;
             fprintf(stderr,"Runtime: semaphore event close failed (%lu)\n",(unsigned long)GetLastError());
         }
