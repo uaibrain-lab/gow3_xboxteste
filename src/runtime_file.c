@@ -52,6 +52,7 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
 typedef struct { int used, host, writable, stop_mutation; Listing *dir; size_t position; char path[512]; } File;
 typedef struct { char guest[64]; char host[768]; int read_only, save_transaction, dirty_lease; } Mount;
 static File files[MAX_FILES];
+static unsigned char file_reserved[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
 static uint64_t bytes_read;
@@ -368,7 +369,7 @@ static int game_path(const char *p) {
            (!strncmp(p,"/hostapp",8) && (!p[8] || p[8]=='/'));
 }
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
-static int64_t do_open_impl(const char *guest,int flags,int mode) {
+static int64_t do_open_impl(const char *guest,int flags,int mode,int fd) {
     if((flags&3)==3) return -EINVAL;
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
@@ -411,9 +412,6 @@ static int64_t do_open_impl(const char *guest,int flags,int mode) {
     }
 #endif
     pthread_mutex_lock(&lock);
-    int fd=-1;
-    for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
-    if (fd<0) { pthread_mutex_unlock(&lock); if (host>=0) close(host); free_listing(dir); return -EMFILE; }
     files[fd]=(File){.used=1,.host=host,.dir=dir,.writable=(flags&3)!=0};
 #ifdef GOW3_EMBEDDED_HOST
     files[fd].stop_mutation=(flags & (3|0x8|0x200|0x400|0x800))!=0;
@@ -443,7 +441,22 @@ static int64_t do_open(const char *guest,int flags,int mode) {
 #ifdef GOW3_EMBEDDED_HOST
     AcquireSRWLockShared(&mount_lifetime);
 #endif
-    int64_t r=do_open_impl(guest,flags,mode);
+    /* Reserve before host I/O: EMFILE must never truncate/create a file.
+     * Unpublished reservations are invisible to descriptor operations. */
+    pthread_mutex_lock(&lock);
+    int fd=-1;
+    for(int i=3;i<MAX_FILES;++i) if(!files[i].used && !file_reserved[i]) {
+        file_reserved[i]=1;
+        fd=i;
+        break;
+    }
+    pthread_mutex_unlock(&lock);
+    int64_t r=fd<0 ? -EMFILE : do_open_impl(guest,flags,mode,fd);
+    if(fd>=0) {
+        pthread_mutex_lock(&lock);
+        file_reserved[fd]=0;
+        pthread_mutex_unlock(&lock);
+    }
 #ifdef GOW3_EMBEDDED_HOST
     ReleaseSRWLockShared(&mount_lifetime);
 #endif
@@ -462,10 +475,14 @@ static int64_t fd_close_serialized(int fd) {
 #ifdef GOW3_UWP
         if (f->writable && fsync(f->host)) { error=errno ? errno : EIO; durable_close_failed=1; }
 #endif
-        if (close(f->host) && !error) error=errno ? errno : EIO;
+        if (close(f->host)) {
+            if(!error) error=errno ? errno : EIO;
 #ifdef GOW3_UWP
-        if (error && f->writable) durable_close_failed=1;
+            /* Read-only descriptors also own native resources. Never retry
+             * an ambiguous CRT close or report a clean runtime release. */
+            durable_close_failed=1;
 #endif
+        }
     }
     free_listing(f->dir);
 #ifdef GOW3_EMBEDDED_HOST
@@ -480,6 +497,9 @@ static int64_t fd_close_serialized(int fd) {
  * Keep failure sticky; the caller must not announce a clean library return. */
 int runtime_file_shutdown_quiescent(void) {
     pthread_mutex_lock(&lock);
+    for (int fd=3;fd<MAX_FILES;++fd) {
+        if(file_reserved[fd]) { pthread_mutex_unlock(&lock); return 0; }
+    }
     for (int fd=3;fd<MAX_FILES;++fd) {
         File *f=&files[fd];
         if (!f->used) continue;
