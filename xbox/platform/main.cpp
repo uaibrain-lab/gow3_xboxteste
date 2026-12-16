@@ -856,7 +856,8 @@ static void open_session_log(const std::string& log) {
     close_session_log(); // An earlier session of this process still has it open.
     const auto path=std::wstring(winrt::to_hstring(log).c_str());
     const auto previous=path+L".old";
-    MoveFileExFromAppW(path.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING);
+    DeleteFileFromAppW(previous.c_str());
+    MoveFileFromAppW(path.c_str(),previous.c_str());
     // Both append, so neither writes over the other.
     if(!_wfreopen(path.c_str(),L"a",stdout)) return;
     _wfreopen(path.c_str(),L"a",stderr);

@@ -128,7 +128,16 @@ Presenter::Presenter(vk::PhysicalDevice physical,vk::Device device,vk::Queue que
     ComPtr<IUnknown> window; window.Attach(gow3_uwp_core_window());
     if(!window) throw std::runtime_error("No CoreWindow bound to the UWP presenter");
     ComPtr<IDXGISwapChain1> chain;
-    Check(factory->CreateSwapChainForCoreWindow(p.native_queue.Get(),window.Get(),&desc,nullptr,&chain),"Create CoreWindow swapchain");
+    HRESULT created=factory->CreateSwapChainForCoreWindow(p.native_queue.Get(),window.Get(),&desc,nullptr,&chain);
+#ifdef GOW3_EMBEDDED_HOST
+    // DXGI lets go of the host's own swapchain on the window thread's event pump, a moment after its release.
+    for(int attempt=0;FAILED(created)&&attempt<200;++attempt) {
+        Sleep(25);
+        created=factory->CreateSwapChainForCoreWindow(p.native_queue.Get(),window.Get(),&desc,nullptr,&chain);
+        if(SUCCEEDED(created)) std::printf("CoreWindow free after %d retries\n",attempt+1);
+    }
+#endif
+    Check(created,"Create CoreWindow swapchain");
     Check(chain.As(&p.swapchain),"Query CoreWindow swapchain");
     Check(p.native->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&p.allocator)),"Create copy allocator");
     Check(p.native->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,p.allocator.Get(),nullptr,IID_PPV_ARGS(&p.list)),"Create copy list");
