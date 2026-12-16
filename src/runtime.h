@@ -145,6 +145,14 @@ int runtime_audio_shutdown_quiescent(void);
 int runtime_file_shutdown_quiescent(void);
 int runtime_savedata_shutdown_quiescent(void);
 #endif
+/* A failure of the runtime itself. Embedded, the host outlives nothing it
+ * cannot vouch for but must not just vanish: see runtime_terminal.h. */
+#ifdef GOW3_EMBEDDED_HOST
+#include "runtime_terminal.h"
+#define RUNTIME_HOST_FATAL(status) runtime_host_terminal(status)
+#else
+#define RUNTIME_HOST_FATAL(status) exit(status)
+#endif
 #ifndef RUNTIME_GUEST_FATAL
 #define RUNTIME_GUEST_FATAL(status) exit(status)
 #endif

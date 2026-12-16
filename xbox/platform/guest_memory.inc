@@ -41,7 +41,11 @@ static void uwp_apply_protection(UwpPage *page) {
 }
 static void uwp_fail(const char *what,uintptr_t address) {
     fprintf(stderr,"STOP: UWP %s at %p, error %lu\n",what,(void *)address,GetLastError());
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_host_terminal(21);
+#else
     fflush(stderr); TerminateProcess(GetCurrentProcess(),21); abort();
+#endif
 }
 static int pool(void);
 #include "guest_swap.inc"

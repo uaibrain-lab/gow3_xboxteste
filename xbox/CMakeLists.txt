@@ -48,7 +48,7 @@ if(GOW3_EMBEDDED_HOST)
   endif()
   add_library(gow3::embedded ALIAS gow3_uwp)
   target_compile_definitions(gow3_uwp PRIVATE GOW3_EMBEDDED_HOST)
-  target_sources(gow3_uwp PRIVATE "${GOW3_ROOT}/src/runtime_stop.c")
+  target_sources(gow3_uwp PRIVATE "${GOW3_ROOT}/src/runtime_stop.c" "${GOW3_ROOT}/src/runtime_terminal.c")
   # The host owns its executable, manifest, CoreWindow and linker settings.
   # It must meet the original guest address/stack contract before boot.
   set_property(TARGET gow3_uwp PROPERTY GOW3_EMBEDDED_HEADERS "${CMAKE_CURRENT_LIST_DIR}/platform/embedded_prepare.h")
@@ -86,14 +86,17 @@ if(GOW3_EMBEDDED_HOST)
     SOURCES "${GOW3_ROOT}/tests/test_stop_evict_win.c" "${S}/runtime_stop.c" "${S}/compat_win.c")
   gow3_embedded_test(gow3-session-cycle-test DEFINITIONS GOW3_UWP
     SOURCES "${GOW3_ROOT}/tests/test_session_cycle_win.c" "${S}/runtime.c" "${S}/runtime_thread.c" "${S}/runtime_mutex.c"
-            "${S}/runtime_rwlock.c" "${S}/runtime_sema.c" "${S}/runtime_kernel.c" "${S}/runtime_stop.c" "${S}/compat_win.c" platform/runtime_compat.c)
+            "${S}/runtime_rwlock.c" "${S}/runtime_sema.c" "${S}/runtime_kernel.c" "${S}/runtime_stop.c" "${S}/runtime_terminal.c" "${S}/compat_win.c" platform/runtime_compat.c)
+  gow3_embedded_test(gow3-terminal-test DEFINITIONS GOW3_UWP GOW3_TERMINAL_WAIT_MS=1500
+    SOURCES "${GOW3_ROOT}/tests/test_terminal_win.c" "${S}/runtime.c" "${S}/runtime_thread.c" "${S}/runtime_mutex.c"
+            "${S}/runtime_rwlock.c" "${S}/runtime_sema.c" "${S}/runtime_kernel.c" "${S}/runtime_stop.c" "${S}/runtime_terminal.c" "${S}/compat_win.c" platform/runtime_compat.c)
   gow3_embedded_test(gow3-save-transactions-test DEFINITIONS GOW3_UWP
     SOURCES "${GOW3_ROOT}/tests/test_save_transactions_win.c" "${S}/runtime_file.c" "${S}/runtime_stop.c" "${S}/compat_win.c" platform/runtime_compat.c)
   # Boots a synthetic game through the production loader and guest memory. Its
   # guest code is copied out of the executable, so it must be self-contained.
   gow3_embedded_test(gow3-loader-boot-test DEFINITIONS GOW3_UWP
     SOURCES "${GOW3_ROOT}/tests/test_loader_boot_win.c" "${S}/runtime.c" "${S}/runtime_thread.c" "${S}/runtime_mutex.c"
-            "${S}/runtime_rwlock.c" "${S}/runtime_sema.c" "${S}/runtime_kernel.c" "${S}/runtime_stop.c" "${S}/runtime_memory.c"
+            "${S}/runtime_rwlock.c" "${S}/runtime_sema.c" "${S}/runtime_kernel.c" "${S}/runtime_stop.c" "${S}/runtime_terminal.c" "${S}/runtime_memory.c"
             "${S}/runtime_file.c" "${S}/runtime_savedata.c" "${S}/runtime_content.c" "${S}/runtime_services.c" "${S}/runtime_rtc.c"
             "${S}/runtime_time.c" "${S}/compat_win.c" "${S}/cpu_check.c" "${S}/isa_emulate.c" "${S}/isa_rewrite.c" "${S}/probe.c"
             platform/runtime_compat.c)

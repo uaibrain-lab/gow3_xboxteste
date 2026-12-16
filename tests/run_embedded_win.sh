@@ -19,14 +19,18 @@ run stop-evict
 run save-transactions
 "${cc[@]}" "${full[@]}" -masm=att -I. -Itests -Wno-deprecated-non-prototype -Wl,--disable-high-entropy-va -DSESSIONS="${SESSIONS:-20}" \
     tests/test_session_cycle_win.c src/runtime.c src/runtime_thread.c src/runtime_mutex.c src/runtime_rwlock.c src/runtime_sema.c \
-    src/runtime_kernel.c src/runtime_stop.c src/compat_win.c xbox/platform/runtime_compat.c -o "$out/session-cycle.exe" -lbcrypt -lpthread
+    src/runtime_kernel.c src/runtime_stop.c src/runtime_terminal.c src/compat_win.c xbox/platform/runtime_compat.c -o "$out/session-cycle.exe" -lbcrypt -lpthread
 run session-cycle
+"${cc[@]}" "${full[@]}" -masm=att -I. -Itests -Wno-deprecated-non-prototype -Wl,--disable-high-entropy-va -DGOW3_TERMINAL_WAIT_MS=1500 \
+    tests/test_terminal_win.c src/runtime.c src/runtime_thread.c src/runtime_mutex.c src/runtime_rwlock.c src/runtime_sema.c \
+    src/runtime_kernel.c src/runtime_stop.c src/runtime_terminal.c src/compat_win.c xbox/platform/runtime_compat.c -o "$out/terminal.exe" -lbcrypt -lpthread
+run terminal
 "${cc[@]}" "${full[@]}" -DGOW3_SEMA_TEST_CLOSE_EVENT tests/test_sema_embedded_win.c src/runtime_sema.c src/compat_win.c \
     xbox/platform/runtime_compat.c -o "$out/sema.exe" -lbcrypt -lpthread
 run sema
 "${cc[@]}" "${full[@]}" -masm=att -I. -Itests -Wno-deprecated-non-prototype -Wl,--disable-high-entropy-va -DROUNDS="${ROUNDS:-5}" \
     -fno-stack-protector -fno-jump-tables tests/test_loader_boot_win.c \
-    src/{runtime,runtime_thread,runtime_mutex,runtime_rwlock,runtime_sema,runtime_kernel,runtime_stop,runtime_memory,runtime_file}.c \
+    src/{runtime,runtime_thread,runtime_mutex,runtime_rwlock,runtime_sema,runtime_kernel,runtime_stop,runtime_terminal,runtime_memory,runtime_file}.c \
     src/{runtime_savedata,runtime_content,runtime_services,runtime_rtc,runtime_time,compat_win,cpu_check,isa_emulate,isa_rewrite,probe}.c \
     xbox/platform/runtime_compat.c -o "$out/loader-boot.exe" -lbcrypt -lpthread -lws2_32 -lpsapi
 run loader-boot

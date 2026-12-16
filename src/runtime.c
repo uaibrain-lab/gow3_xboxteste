@@ -24,7 +24,7 @@ int runtime_guest_callback_arm(Gow3GuestBoundary *boundary) {
     return 1;
 }
 void runtime_guest_callback_pop(Gow3GuestBoundary *boundary) {
-    if (callback_boundary!=boundary) abort();
+    if (callback_boundary!=boundary) RUNTIME_HOST_FATAL(21);
     boundary->armed=0;
     runtime_stop_set_callback(boundary->previous);
     callback_boundary=boundary->previous;
@@ -125,7 +125,7 @@ __attribute__((noreturn)) void runtime_guest_process_exit(int status) {
     gow3_probe_exit_main(status);
     runtime_thread_exit_guest_current((void*)(intptr_t)status);
     fputs("STOP: guest process exit outside a supported native entry boundary\n",stderr);
-    abort();
+    RUNTIME_HOST_FATAL(status ? status : 21);
 }
 #endif
 #include "gpu/spartanportgpu.h"
@@ -177,7 +177,7 @@ int runtime_set_module_tls_checked(uint64_t module, const void *data, uint64_t f
     return 1;
 }
 void runtime_set_module_tls(uint64_t module, const void *data, uint64_t filesz, uint64_t memsz) {
-    if(!runtime_set_module_tls_checked(module,data,filesz,memsz)) exit(21);
+    if(!runtime_set_module_tls_checked(module,data,filesz,memsz)) RUNTIME_HOST_FATAL(21);
 }
 void runtime_set_libc_tls(const void *data, uint64_t filesz, uint64_t memsz) { runtime_set_module_tls(2,data,filesz,memsz); }
 static ABI void *guest_tls_get_addr(const uint64_t *index) {
@@ -228,7 +228,7 @@ int runtime_start_checked(uint64_t flags) {
     return 1;
 }
 void runtime_start(uint64_t flags) {
-    if (!runtime_start_checked(flags)) exit(1);
+    if (!runtime_start_checked(flags)) RUNTIME_HOST_FATAL(1);
 }
 static void (*report_hook)(void); /* loader extras (ISA site counts) */
 void runtime_report(void) {
@@ -354,7 +354,7 @@ static ABI int guard_acquire(uint64_t *guard) {
             gow3_probe_exit_main(0);
             runtime_thread_exit_guest_current(NULL);
             fputs("STOP: static initialization cancellation outside guest boundary\n",stderr);
-            abort();
+            RUNTIME_HOST_FATAL(21);
         }
 #endif
         uint64_t expected = 0;
@@ -383,8 +383,13 @@ static ABI void guard_abort(uint64_t *guard) {
     atomic_fetch_and_explicit((_Atomic uint64_t *)guard, UINT64_C(0xffffffff), memory_order_release);
 }
 static ABI __attribute__((noreturn)) void stack_fail(void) {
+    /* The frames above are not trustworthy: never leave through them. */
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_host_terminal(22);
+#else
     fputs("STOP: guest stack protector detected corruption\n", stderr);
     exit(22);
+#endif
 }
 static ABI void *guest_memset(void *dst, int value, size_t size) {
     atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memset(dst, value, size);

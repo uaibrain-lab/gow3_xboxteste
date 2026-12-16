@@ -89,6 +89,7 @@ jobs:
           # Run the isolated module tests before the expensive renderer link.
           Invoke-Test gow3-stop-evict-test
           Invoke-Test gow3-session-cycle-test
+          Invoke-Test gow3-terminal-test
           Invoke-Test gow3-save-transactions-test
           Invoke-Test gow3-sema-embedded-test
           Invoke-Test gow3-trophy-bridge-test

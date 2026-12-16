@@ -184,7 +184,7 @@ static DWORD win_prot(int prot) {
 }
 static void win_fail(const char *what, uintptr_t address, uint64_t size) {
     fprintf(stderr,"STOP: %s failed at %p (+0x%" PRIx64 "), error %lu\n",what,(void *)address,size,GetLastError());
-    exit(21);
+    RUNTIME_HOST_FATAL(21);
 }
 static size_t region_index(uintptr_t a) { /* first region with end > a */
     size_t lo=0, hi=region_count;
@@ -195,7 +195,7 @@ static void region_insert(size_t at, HostRegion r) {
     if (region_count==region_capacity) {
         size_t capacity=region_capacity ? region_capacity*2 : 256;
         HostRegion *next=realloc(regions,capacity*sizeof(*regions));
-        if (!next) { fputs("Out of memory (host regions)\n",stderr); exit(1); }
+        if (!next) { fputs("Out of memory (host regions)\n",stderr); RUNTIME_HOST_FATAL(1); }
         regions=next; region_capacity=capacity;
     }
     memmove(regions+at+1,regions+at,(region_count-at)*sizeof(*regions));
@@ -352,7 +352,7 @@ static int reserve_hooks(size_t extra) {
 static void queue_hook(int kind, uintptr_t address, uint64_t size) {
     GpuRange hook = kind==HOOK_MAP ? hook_map : kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
     if (!hook) return;
-    if (pending_count==pending_capacity) { fputs("STOP: GPU hook reservation invariant\n",stderr); exit(21); }
+    if (pending_count==pending_capacity) { fputs("STOP: GPU hook reservation invariant\n",stderr); RUNTIME_HOST_FATAL(21); }
     pending[pending_count++]=(PendingHook){kind,address,size};
 }
 /* Runs queued GPU notifications; callers invoke it after dropping the lock. */

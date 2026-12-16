@@ -102,7 +102,7 @@ static _Noreturn void fail(const char *message) {
 #ifdef GOW3_EMBEDDED_HOST
     if (bootstrap_recovery) spartanport_longjmp(*bootstrap_recovery,1);
 #endif
-    exit(1);
+    RUNTIME_HOST_FATAL(1);
 }
 static uint64_t read64(FILE *f) {
     unsigned char b[8];

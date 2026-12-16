@@ -171,7 +171,7 @@ int runtime_thread_try_tcb_offset(uint32_t *offset) {
 }
 uint32_t runtime_thread_tcb_offset(void) {
     uint32_t offset;
-    if (!runtime_thread_try_tcb_offset(&offset)) exit(21);
+    if (!runtime_thread_try_tcb_offset(&offset)) RUNTIME_HOST_FATAL(21);
     return offset;
 }
 static int set_gs(void *base) {
@@ -244,7 +244,7 @@ static int attach_checked(GuestThread *t) {
     return 1;
 }
 static void attach(GuestThread *t) {
-    if (!attach_checked(t)) exit(21);
+    if (!attach_checked(t)) RUNTIME_HOST_FATAL(21);
 }
 static GuestThread *new_thread(void) {
     GuestThread *t=calloc(1,sizeof(*t));
@@ -919,7 +919,7 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
      * boundary; callback threads must never jump through their owner. */
     gow3_probe_exit_main(0);
     fputs("STOP: pthread_exit outside guest entry boundary\n",stderr);
-    abort();
+    RUNTIME_HOST_FATAL(21);
 #else
     GuestThread *t=runtime_thread_current();
     if (t->host_owned) { fputs("STOP: pthread_exit on host-owned/main thread\n",stderr); exit(21); }

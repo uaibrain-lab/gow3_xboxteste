@@ -12,3 +12,4 @@ EXPORTS
     gow3_uwp_toggle_host_exit_menu
     gow3_uwp_host_exit_menu_state
     gow3_uwp_bind_trophies_v1
+    gow3_uwp_bind_terminal_v1

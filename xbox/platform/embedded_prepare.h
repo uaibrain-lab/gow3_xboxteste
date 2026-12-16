@@ -20,6 +20,11 @@ unsigned gow3_uwp_embedded_abi_version(void);
 typedef int (*Gow3TrophySink)(void *context,int32_t id,int32_t platinum);
 int gow3_uwp_bind_trophies_v1(const uint32_t *valid,const uint32_t *earned,
     const uint32_t *required,int32_t platinum,Gow3TrophySink sink,void *context);
+/* Optional: the host hears of a failure the process cannot play on from. The
+ * sink runs once on the failing thread and must only signal; that thread then
+ * stays stopped and the host restarts the process. See runtime_terminal.h. */
+typedef void (*Gow3TerminalSink)(void *context,int status);
+int gow3_uwp_bind_terminal_v1(Gow3TerminalSink sink,void *context);
 /* UI thread: toggle confirmation; poll 0 closed, 1 open, 2 confirmed. */
 int gow3_uwp_toggle_host_exit_menu(void);
 int gow3_uwp_host_exit_menu_state(void);

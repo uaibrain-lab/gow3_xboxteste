@@ -13,7 +13,7 @@ static uint32_t parameters[5];
 static unsigned queries, lists;
 void runtime_content_configure(const uint32_t values[5]) {
     if (refs || initialized || (values[0]!=1 && values[0]!=3)) {
-        fputs("ERROR: invalid or late content profile\n",stderr); exit(1);
+        fputs("ERROR: invalid or late content profile\n",stderr); RUNTIME_HOST_FATAL(1);
     }
     memcpy(parameters,values,sizeof(parameters)); configured=1;
 }
