@@ -585,6 +585,7 @@ struct Gow3BootPlan {
     std::string direct_memory;
     std::string dump,engine_root,user;
     std::string hud="0 0"; // SPARTAN_HOST_HUD
+    std::string language="en",log; // SPARTAN_HOST_LANG and this session's log
 };
 
 static bool known_resolution(const std::string& name) {
@@ -663,6 +664,11 @@ extern "C" const char* gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan* plan
 extern "C" int gow3_uwp_boot_plan_set_hud_defaults(Gow3BootPlan* plan,int shown,unsigned items) {
     if(!plan||items>=(1u<<7)) return 0;
     try { plan->hud=std::string(shown ? "1 " : "0 ")+std::to_string(items); return 1; }
+    catch(...) { return 0; }
+}
+extern "C" int gow3_uwp_boot_plan_set_session_v1(Gow3BootPlan* plan,const char* language,const char* log) {
+    if(!plan||!language) return 0;
+    try { plan->language=language; plan->log=log ? log : ""; return 1; }
     catch(...) { return 0; }
 }
 extern "C" void gow3_uwp_destroy_boot_plan(Gow3BootPlan* plan) { delete plan; }
@@ -748,6 +754,7 @@ std::map<std::string,std::string> embedded_environment(const Gow3BootPlan& plan)
         {"SPARTAN_CAPTURE_TRIGGER",plan.engine_root+"\\capture.txt"},
         {"SPARTAN_TOGGLE_FILE",plan.engine_root+"\\toggles.txt"},
         {"SPARTAN_HOST_HUD",plan.hud},
+        {"SPARTAN_HOST_LANG",plan.language},{"SPARTAN_HOST_PRELOAD","1"},
         {"SPARTAN_UPSCALER","off"},{"SPARTAN_READBACK_LINEAR","1"},
         {"SPARTAN_NO_MSAA","1"},{"SPARTAN_DRAW_PIPE","1"},
         {"SPARTAN_VK_RECORD_THREAD","1"},{"SPARTAN_COPY_THREADS","2"},
@@ -759,7 +766,7 @@ std::map<std::string,std::string> embedded_environment(const Gow3BootPlan& plan)
         {"SPARTAN_UWP_RENDER_RES",plan.resolution},{"SPARTAN_DMEM_MB",plan.direct_memory},
         {"SPARTAN_ENGINE_FPS","60"},{"SPARTAN_VBLANK_HZ","60"}
     };
-    // Exactly the three booleans written by Arara's GoW3 graphics page.
+    // Exactly the four booleans written by Arara's GoW3 graphics page.
     // Resolution is already validated by the boot plan; no debug override.
     std::ifstream config(winrt::to_hstring(plan.user+"\\graphics.cfg").c_str());
     for(std::string line;std::getline(config,line);) {
@@ -771,6 +778,7 @@ std::map<std::string,std::string> embedded_environment(const Gow3BootPlan& plan)
         if(key=="async_shaders") values["SPARTAN_ASYNC_SHADERS"]=value;
         else if(key=="deferred_readback") values["SPARTAN_DEFERRED_READBACK"]=value;
         else if(key=="stale_readback") values["SPARTAN_STALE_READBACK"]=value;
+        else if(key=="preload_shaders") values["SPARTAN_HOST_PRELOAD"]=value;
     }
     return values;
 }
@@ -827,6 +835,37 @@ extern "C" int runtime_memory_release_guest_windows_quiescent(void);
 extern "C" int runtime_memory_reset_low_cursor_quiescent(void);
 
 extern "C" unsigned gow3_uwp_embedded_abi_version(void) { return 1; }
+static std::mutex handoff_mutex;
+static void (*handoff_sink)(void*)=nullptr;
+static void* handoff_context=nullptr;
+extern "C" void gow3_uwp_bind_window_handoff_v1(void (*sink)(void*),void* context) {
+    std::lock_guard<std::mutex> guard(handoff_mutex);
+    handoff_sink=sink; handoff_context=context;
+}
+void gow3_uwp_take_window() {
+    std::lock_guard<std::mutex> guard(handoff_mutex);
+    if(handoff_sink) handoff_sink(handoff_context);
+}
+// What the engine says goes to a file of the session. Nothing else of the process writes to its standard
+// output; without this, a failure in here leaves no trace.
+static void close_session_log() {
+    _wfreopen(L"NUL",L"w",stdout); _wfreopen(L"NUL",L"w",stderr);
+}
+static void open_session_log(const std::string& log) {
+    if(log.empty()) return;
+    close_session_log(); // An earlier session of this process still has it open.
+    const auto path=std::wstring(winrt::to_hstring(log).c_str());
+    const auto previous=path+L".old";
+    MoveFileExFromAppW(path.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING);
+    // Both append, so neither writes over the other.
+    if(!_wfreopen(path.c_str(),L"a",stdout)) return;
+    _wfreopen(path.c_str(),L"a",stderr);
+    setvbuf(stdout,nullptr,_IONBF,0); setvbuf(stderr,nullptr,_IONBF,0);
+    SYSTEMTIME now{}; GetLocalTime(&now);
+    std::printf("God of War III session %04u-%02u-%02u %02u:%02u:%02u, app memory %llu of %llu MiB\n",now.wYear,now.wMonth,now.wDay,
+        now.wHour,now.wMinute,now.wSecond,winrt::Windows::System::MemoryManager::AppMemoryUsage()>>20,
+        winrt::Windows::System::MemoryManager::AppMemoryUsageLimit()>>20);
+}
 extern "C" int spartanportgpu_toggle_host_exit_menu(void);
 extern "C" int spartanportgpu_host_exit_menu_state(void);
 extern "C" void spartanportgpu_host_exit_attempt_finished(int terminal);
@@ -863,6 +902,7 @@ extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status)
         embedded_run_state=EmbeddedRunState::Failed;
         return 0;
     }
+    open_session_log(plan->log);
     try {
         std::vector<char*> args;
         for(auto& argument:plan->arguments) args.push_back(argument.data());
@@ -881,6 +921,7 @@ extern "C" int gow3_uwp_run_prepared_plan(Gow3BootPlan* plan,int* loader_status)
         runtime_request_guest_stop();
         int explicit_status=0;
         if (runtime_guest_exit_status(&explicit_status)) *loader_status=explicit_status;
+        std::printf("Embedded: loader returned %d\n",*loader_status);
         std::lock_guard<std::mutex> guard(embedded_run_mutex);
         embedded_run_state=EmbeddedRunState::Returned;
         return 1;
@@ -998,6 +1039,7 @@ extern "C" int gow3_uwp_release_session_quiescent(unsigned* pending_stage) {
             default: return 0;
             }
             if(!ok) return 0;
+            std::printf("Embedded: release stage %u done\n",embedded_release_stage);
             ++embedded_release_stage;
         }
         std::lock_guard<std::mutex> guard(embedded_run_mutex);
@@ -1040,12 +1082,15 @@ extern "C" int gow3_uwp_rearm_session_quiescent(unsigned* pending_stage) {
             default: return 0;
             }
             if(!ok) return 0;
+            std::printf("Embedded: rearm stage %u done\n",embedded_rearm_stage);
             ++embedded_rearm_stage;
         }
         runtime_guest_stop_clear_quiescent();
         embedded_release_stage=GOW3_RELEASE_GUEST_DRAIN;
         embedded_rearm_stage=GOW3_REARM_LOADER;
         embedded_run_state=EmbeddedRunState::Idle;
+        std::puts("Embedded: session over, ready for another");
+        close_session_log();
         if(pending_stage) *pending_stage=GOW3_REARM_COMPLETE;
         return 1;
     } catch(...) { return 0; }

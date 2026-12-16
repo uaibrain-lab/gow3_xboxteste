@@ -25,6 +25,11 @@ int gow3_uwp_bind_trophies_v1(const uint32_t *valid,const uint32_t *earned,
  * stays stopped and the host restarts the process. See runtime_terminal.h. */
 typedef void (*Gow3TerminalSink)(void *context,int status);
 int gow3_uwp_bind_terminal_v1(Gow3TerminalSink sink,void *context);
+/* Optional: called on a renderer thread just before it creates its swapchain on
+ * the bound window. The host may draw there until then and must have let the
+ * window go when the sink returns. It is called once per swapchain. */
+typedef void (*Gow3HandoffSink)(void *context);
+void gow3_uwp_bind_window_handoff_v1(Gow3HandoffSink sink,void *context);
 /* UI thread: toggle confirmation; poll 0 closed, 1 open, 2 confirmed. */
 int gow3_uwp_toggle_host_exit_menu(void);
 int gow3_uwp_host_exit_menu_state(void);
@@ -53,6 +58,10 @@ const char *gow3_uwp_boot_plan_direct_memory(const Gow3BootPlan *plan);
 void gow3_uwp_destroy_boot_plan(Gow3BootPlan *plan);
 /* Optional ABI v1 extension: performance readout of this session. */
 int gow3_uwp_boot_plan_set_hud_defaults(Gow3BootPlan *plan,int shown,unsigned items);
+/* Optional ABI v1 extension, before the plan runs. language: "pt", "es" or
+ * "en", for the texts the engine shows. log: UTF-8 path of this session's log
+ * (the engine's standard output; the one before is kept beside it), or NULL. */
+int gow3_uwp_boot_plan_set_session_v1(Gow3BootPlan *plan,const char *language,const char *log);
 // Apply original loader environment for one exclusive motor session.
 // Does not start the guest, pager or renderer. Must precede those components.
 // Host must serialize access to SPARTAN_* process variables; restore only

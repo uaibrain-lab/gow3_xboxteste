@@ -18,6 +18,7 @@
 #include "spartanport_toggles.h"
 #include "spartanport_settings.h"
 #include "spartanport_graphics.h"
+#include "spartanport_overlay.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -774,7 +775,12 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
-                    if (!main_port.is_open) {
+                    if (!main_port.is_open
+#ifdef GOW3_EMBEDDED_HOST
+                        // Open, but the game has shown nothing yet: the loading screen keeps moving.
+                        || SpartanOverlay::Starting()
+#endif
+                    ) {
                         DrawBlankFrame();
                     } else if (ImGui::Core::MustKeepDrawing()) {
                         DrawLastFrame();

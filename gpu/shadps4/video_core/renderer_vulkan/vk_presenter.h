@@ -105,6 +105,9 @@ public:
     void Present(Frame* frame, bool is_reusing_frame = false, bool is_game_frame = true);
     /// spartanport: a black frame with the loading screen (SpartanOverlay::SetLoading) only.
     void PresentLoadingFrame();
+#ifdef GOW3_EMBEDDED_HOST
+    void PrepareShadersForHost();
+#endif
     Frame* PrepareLastFrame();
 
 private:

@@ -34,6 +34,9 @@ extern "C" void gow3_uwp_choose_game_folder(char* message, size_t size);
 #include "video_core/texture_cache/image.h"
 
 #include <miniz.h>
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" int runtime_guest_stop_requested(void);
+#endif
 
 #include <algorithm>
 #include <array>
@@ -434,6 +437,17 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     }
 #endif
 
+#ifdef GOW3_EMBEDDED_HOST
+    // From here to the game's first picture the window always says what is happening.
+    SpartanOverlay::SetStarting(true);
+    PresentLoadingFrame();
+    if (const char* preload = std::getenv("SPARTAN_HOST_PRELOAD"); preload && *preload == '0') {
+        on_demand = true; // As the standalone menu's "Start game without loading shaders".
+    } else {
+        PrepareShadersForHost();
+    }
+#endif
+
     const bool binary_cache = EmulatorSettingsImpl::Flag("SPARTAN_PIPELINE_BINARIES", true) &&
                               EmulatorSettings.IsPipelineCacheEnabled();
     const bool capture_only = EmulatorSettingsImpl::Flag("SPARTAN_PIPELINE_BINARY_ISOLATED", false) &&
@@ -458,7 +472,12 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     auto last = std::chrono::steady_clock::now();
     rasterizer->GetPipelineCache().WarmUp([&](u32 done, u32 total) {
         const auto now = std::chrono::steady_clock::now();
-        if (now - last < std::chrono::milliseconds(250)) {
+#ifdef GOW3_EMBEDDED_HOST
+        constexpr auto redraw = std::chrono::milliseconds(50); // The host's loading screen is animated.
+#else
+        constexpr auto redraw = std::chrono::milliseconds(250);
+#endif
+        if (now - last < redraw) {
             return;
         }
         last = now;
@@ -468,6 +487,82 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     SpartanOverlay::SetLoading(false, 0, 0);
 
 }
+
+#ifdef GOW3_EMBEDDED_HOST
+/// The standalone menu's "Precompile shaders", offered by itself before the first game: it reads the
+/// dump's shaders and translates them once. The answer is kept beside the player's settings; a "not
+/// now" is asked again only when the host clears it.
+void Presenter::PrepareShadersForHost() {
+    namespace O = SpartanOverlay;
+    const char* dump = std::getenv("SPARTAN_PRECOMPILE_DUMP");
+    const char* user = std::getenv("SPARTAN_GPU_USER_DIR");
+    if (!dump || !*dump || !user || !*user) return;
+    const auto record = std::filesystem::path(user) / "shader-preparation.txt";
+    const auto remember = [&](const char* state) {
+        std::ofstream out(record, std::ios::trunc);
+        out << state << '\n';
+    };
+    std::error_code ec;
+    std::string state;
+    { std::ifstream in(record); std::getline(in, state); }
+    const bool library = std::filesystem::exists(Gow3Precompile::CacheDirectory() / "templates.gti", ec);
+    if (state == "later" || (state == "ready" && library)) return;
+    const auto stopping = [] { return runtime_guest_stop_requested() != 0; };
+    O::BeginChoice(O::HostText("Preparar os efeitos do jogo antes de começar?\n"
+                               "Evita travadas durante a partida. É feito uma vez, leva alguns minutos e usa até 3 GB.",
+                               "¿Preparar los efectos del juego antes de empezar?\n"
+                               "Evita tirones durante la partida. Se hace una vez, tarda unos minutos y usa hasta 3 GB.",
+                               "Prepare the game's effects before starting?\n"
+                               "It avoids stutters while playing. It is done once, takes a few minutes and uses up to 3 GB."),
+                   {O::HostText("Preparar agora (recomendado)", "Preparar ahora (recomendado)", "Prepare now (recommended)"),
+                    O::HostText("Jogar sem preparar", "Jugar sin preparar", "Play without preparing")}, {}, 0);
+    int choice = -1;
+    while (choice == -1 && !stopping()) {
+        PresentLoadingFrame();
+        choice = O::PollChoice();
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    if (stopping()) return;
+    if (choice != 0) {
+        remember("later");
+        std::printf("Embedded: shader preparation declined\n");
+        return;
+    }
+    struct Skipped {};
+    O::SetLoadingSkippable(true);
+    const auto started = std::chrono::steady_clock::now();
+    const auto seconds = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(); };
+    try {
+        auto last = std::chrono::steady_clock::time_point{};
+        const auto result = Gow3Precompile::Prepare(std::filesystem::path(dump), Gow3Precompile::CacheDirectory(),
+            rasterizer->GetPipelineCache().GetProfile(), [&](const auto& progress) {
+                if (O::LoadingSkipRequested() || stopping()) throw Skipped{};
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last < std::chrono::milliseconds(50) && progress.done != progress.total) return;
+                last = now;
+                O::SetLoadingLabel(progress.scanning
+                    ? O::HostText("Lendo os arquivos do jogo (1 de 3)...", "Leyendo los archivos del juego (1 de 3)...", "Reading the game's files (1 of 3)...")
+                    : progress.vertex
+                    ? O::HostText("Preparando os efeitos (3 de 3)...", "Preparando los efectos (3 de 3)...", "Preparing the effects (3 of 3)...")
+                    : O::HostText("Preparando os efeitos (2 de 3)...", "Preparando los efectos (2 de 3)...", "Preparing the effects (2 of 3)..."));
+                O::SetLoading(true, progress.done, progress.total);
+                PresentLoadingFrame();
+            });
+        remember("ready");
+        std::printf("Embedded: shader preparation done in %.1f s: %u entries, %u variants, %u failed\n", seconds(),
+                    result.prepared_entries, result.compiled + result.already_cached, result.failed);
+    } catch (const Skipped&) {
+        std::printf("Embedded: shader preparation left after %.1f s\n", seconds()); // Offered again next time.
+    } catch (const std::exception& error) {
+        // Most likely no room: the game runs without it, and asking every time would not help.
+        remember("later");
+        std::printf("Embedded: shader preparation failed after %.1f s: %s\n", seconds(), error.what());
+    }
+    O::SetLoadingSkippable(false);
+    O::SetLoading(false, 0, 0);
+    O::SetLoadingLabel({});
+}
+#endif
 
 #ifdef GOW3_UWP
 bool Presenter::ReleaseHostSurface() {
@@ -1036,6 +1131,9 @@ void Presenter::PresentLoadingFrame() {
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
 #ifdef GOW3_UWP
     if(is_game_frame&&!is_reusing_frame) Gow3Uwp::Overlay::Presented();
+#ifdef GOW3_EMBEDDED_HOST
+    if(is_game_frame&&!is_reusing_frame&&SpartanOverlay::Starting()) SpartanOverlay::SetStarting(false);
+#endif
 #endif
     // Free the frame for reuse
     const auto free_frame = [&] {

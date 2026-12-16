@@ -46,6 +46,17 @@ void UpdateTextInput(SDL_Window* window);
 /// Start-up loading screen (pipeline cache warm-up): `total` 0 shows no count.
 void SetLoading(bool active, u32 done, u32 total);
 void SetLoadingLabel(const std::string& label);
+#ifdef GOW3_EMBEDDED_HOST
+/// The same screen from the renderer's creation until the game's first picture, so the player never
+/// looks at a black window. Cleared by the first presented game frame.
+void SetStarting(bool active);
+bool Starting();
+/// One of three texts by the host's language (SPARTAN_HOST_LANG: pt, es, anything else English).
+const char* HostText(const char* pt, const char* es, const char* en);
+/// While set, B on the loading screen asks to skip what is being prepared (the hint names it).
+void SetLoadingSkippable(bool skippable);
+bool LoadingSkipRequested();
+#endif
 /// Background cache warm-up: a small corner note while the game runs; `total` 0 hides it.
 void SetBackgroundLoading(u32 done, u32 total);
 

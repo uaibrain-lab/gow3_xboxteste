@@ -13,3 +13,5 @@ EXPORTS
     gow3_uwp_host_exit_menu_state
     gow3_uwp_bind_trophies_v1
     gow3_uwp_bind_terminal_v1
+    gow3_uwp_bind_window_handoff_v1
+    gow3_uwp_boot_plan_set_session_v1

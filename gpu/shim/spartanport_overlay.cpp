@@ -101,6 +101,10 @@ bool r3_down = false, l2_down = false;
 std::atomic<bool> loading{false};
 std::string loading_label;
 std::atomic<u32> loading_done{0}, loading_total{0};
+#ifdef GOW3_EMBEDDED_HOST
+std::atomic<bool> starting{false};
+std::atomic<int> loading_skip{0}; // 0 not offered, 1 offered, 2 asked for
+#endif
 std::atomic<u32> background_done{0}, background_total{0};
 // A short message in a corner (saved screenshot), shown until notice_until.
 std::mutex notice_mutex;
@@ -897,11 +901,92 @@ void ChoiceBox() {
         }
     }
     ImGui::Separator();
+#ifdef GOW3_EMBEDDED_HOST
+    if (host_owns_menu.load(std::memory_order_acquire))
+        ImGui::TextDisabled("%s", HostText("A  Escolher       B  Voltar", "A  Elegir       B  Volver", "A  Choose       B  Back"));
+    else
+#endif
     ImGui::TextDisabled("%s", PadText("Up/Down or D-pad: choose   Enter or Cross (A): OK   Esc or Circle (B): cancel", "Up/Down or D-pad: choose   Enter or A: OK   Esc or B: cancel", "Up/Down or D-pad: choose   Enter or B: OK   Esc or A: cancel"));
     ImGui::End();
 }
 
+#ifdef GOW3_EMBEDDED_HOST
+s64 NowMs();
+/// The host's hexagon: a bright stretch crawling round a dim track, one lap in 1.8 s.
+void Hexagon(ImDrawList* draw, ImVec2 center, float radius) {
+    constexpr float pi = 3.14159265f;
+    const auto point = [&](float side) {
+        side -= std::floor(side / 6.0f) * 6.0f;
+        const int k = int(side);
+        const auto corner = [&](int i) {
+            const float angle = pi / 2.0f + float(i) * pi / 3.0f;
+            return ImVec2(center.x + radius * std::cos(angle), center.y + radius * std::sin(angle));
+        };
+        const ImVec2 a = corner(k), b = corner(k + 1);
+        const float t = side - float(k);
+        return ImVec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    };
+    const float width = radius * 0.30f;
+    for (int i = 0; i < 6; ++i) draw->PathLineTo(point(float(i)));
+    draw->PathStroke(IM_COL32(255, 255, 255, 26), ImDrawFlags_Closed, width);
+    const double seconds = double(NowMs() % 3600000) / 1000.0;
+    const float head = float(std::fmod(seconds / 1.8, 1.0)) * 6.0f;
+    const float length = 1.9f + 0.6f * std::sin(float(std::fmod(seconds / 2.7, 1.0)) * 2.0f * pi);
+    constexpr int Steps = 24;
+    for (int i = 0; i < Steps; ++i) {
+        const float from = head - length + length * float(i) / Steps, to = head - length + length * float(i + 1) / Steps;
+        draw->AddLine(point(from), point(to), IM_COL32(244, 244, 244, 40 + 215 * (i + 1) / Steps), width);
+    }
+}
+
+/// What the host shows while its library is gone and the game has drawn nothing yet.
+void HostedLoadingScreen() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const ImVec2 size = viewport->WorkSize, at = viewport->WorkPos;
+    ImGui::SetNextWindowPos(at, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin("##arara_loading", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    const auto centered = [&](const char* text, float y, float scale, bool dim) {
+        ImGui::SetWindowFontScale(scale);
+        ImGui::SetCursorPos(ImVec2(std::max(0.0f, (size.x - ImGui::CalcTextSize(text).x) * 0.5f), y));
+        if (dim) ImGui::TextDisabled("%s", text);
+        else ImGui::TextUnformatted(text);
+        ImGui::SetWindowFontScale(1.0f);
+    };
+    const u32 done = loading_done, total = loading ? loading_total.load() : 0;
+    Hexagon(ImGui::GetWindowDrawList(), ImVec2(at.x + size.x * 0.5f, at.y + size.y * 0.42f), size.y * 0.055f);
+    centered("God of War III Remastered", size.y * 0.24f, 2.0f, false);
+    const char* label = !loading ? HostText("Abrindo o jogo...", "Abriendo el juego...", "Opening the game...")
+                        : !loading_label.empty() ? loading_label.c_str()
+                        : total ? HostText("Carregando os efeitos do jogo...", "Cargando los efectos del juego...", "Loading the game's effects...")
+                                : HostText("Preparando os gráficos...", "Preparando los gráficos...", "Preparing graphics...");
+    centered(label, size.y * 0.53f, 1.5f, false);
+    if (total) {
+        char count[64];
+        std::snprintf(count, sizeof(count), "%u%%", u32(u64(std::min(done, total)) * 100 / total));
+        ImGui::SetCursorPos(ImVec2(size.x * 0.34f, size.y * 0.60f));
+        ImGui::ProgressBar(float(std::min(done, total)) / float(total), ImVec2(size.x * 0.32f, 8.0f * base_scale), "");
+        centered(count, size.y * 0.62f, 1.2f, true);
+    }
+    centered(loading_skip == 1 ? HostText("B  Pular e jogar agora", "B  Omitir y jugar ahora", "B  Skip and play now")
+             : loading_skip == 2 ? HostText("Pulando...", "Omitiendo...", "Skipping...")
+                                 : HostText("A primeira vez demora mais. A tela pode ficar assim por alguns minutos.",
+                                            "La primera vez tarda más. La pantalla puede quedar así unos minutos.",
+                                            "The first time takes longer. The screen can stay like this for a few minutes."),
+             size.y * 0.70f, 1.2f, true);
+    ImGui::End();
+    ImGui::PopStyleVar();
+}
+#endif
+
 void LoadingScreen() {
+#ifdef GOW3_EMBEDDED_HOST
+    if (host_owns_menu.load(std::memory_order_acquire)) { HostedLoadingScreen(); return; }
+#endif
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
                                    viewport->WorkPos.y + viewport->WorkSize.y * 0.5f),
@@ -1162,6 +1247,7 @@ void ShutdownQuiescent() {
     choice_active=false; choice_retiring=false; choice_result=-2;
     text_entry_active=false; text_entry_prompt.clear(); text_entry_text.clear();
     loading=false; loading_label.clear(); loading_done=loading_total=0;
+    starting=false; loading_skip=0;
     background_done=background_total=0;
     {
         std::scoped_lock notice_lock{notice_mutex};
@@ -1284,6 +1370,12 @@ bool HandleEvent(const SDL_Event& event) {
     if (HostExitDiscardOffered() && event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
         event.gbutton.button == SDL_GAMEPAD_BUTTON_NORTH) {
         host_exit_discard=true;
+        return true;
+    }
+#endif
+#ifdef GOW3_EMBEDDED_HOST
+    if (loading_skip == 1 && !choice_active) {
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) loading_skip = 2;
         return true;
     }
 #endif
@@ -1430,6 +1522,18 @@ void SetLoading(bool active, u32 done, u32 total) {
     loading_total = total;
     loading = active;
 }
+#ifdef GOW3_EMBEDDED_HOST
+void SetStarting(bool active) {
+    if (starting.exchange(active) && !active) std::puts("Embedded: first game frame presented");
+}
+bool Starting() { return starting; }
+const char* HostText(const char* pt, const char* es, const char* en) {
+    const char* language = std::getenv("SPARTAN_HOST_LANG");
+    return language && !std::strcmp(language, "pt") ? pt : language && !std::strcmp(language, "es") ? es : en;
+}
+void SetLoadingSkippable(bool skippable) { loading_skip = skippable ? 1 : 0; }
+bool LoadingSkipRequested() { return loading_skip == 2; }
+#endif
 void SetLoadingLabel(const std::string& label) {
     std::scoped_lock lock{imgui_mutex};
     loading_label = label;
@@ -1438,6 +1542,9 @@ void SetLoadingLabel(const std::string& label) {
 bool Visible() {
     if (host_owns_menu.load(std::memory_order_acquire))
         return initialized && (loading || SpartanSettings::Get().show_fps ||
+#ifdef GOW3_EMBEDDED_HOST
+                               starting ||
+#endif
                                text_entry_active || choice_active || choice_retiring
 #ifdef GOW3_EMBEDDED_HOST
                                || host_exit_menu != 0
@@ -1455,7 +1562,7 @@ bool Visible() {
 bool CapturesInput() {
     return menu_open || text_entry_active || choice_active
 #ifdef GOW3_EMBEDDED_HOST
-        || host_exit_menu == 1 || host_exit_menu == 2
+        || host_exit_menu == 1 || host_exit_menu == 2 || loading_skip == 1
 #endif
         ;
 }
@@ -1540,7 +1647,11 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         // The host owns the menus, but only the motor can tell the player that a
         // first start is preparing shaders and not frozen. The performance
         // readout follows the host's own setting (SPARTAN_HOST_HUD).
-        if (loading) {
+        if (loading
+#ifdef GOW3_EMBEDDED_HOST
+            || (starting && !choice_active)
+#endif
+        ) {
             LoadingScreen();
         } else if (SpartanSettings::Get().show_fps) {
             FpsCounter();
@@ -1564,24 +1675,26 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         ImGui::TextUnformatted("Arara");
         ImGui::Separator();
         if (host_exit_menu == 1) {
-            ImGui::TextUnformatted("Voltar para a biblioteca?");
-            ImGui::TextWrapped("O jogo pode continuar em segundo plano. O progresso nao salvo pode ser perdido.");
+            ImGui::TextUnformatted(HostText("Voltar para a biblioteca?", "¿Volver a la biblioteca?", "Back to the library?"));
+            ImGui::TextWrapped("%s", HostText("O progresso que você não salvou será perdido.", "Se perderá el progreso que no hayas guardado.", "Progress you have not saved will be lost."));
             ImGui::Spacing();
-            ImGui::TextUnformatted("A  Confirmar       B  Continuar");
+            ImGui::TextUnformatted(HostText("A  Sair do jogo       B  Continuar jogando", "A  Salir del juego       B  Seguir jugando", "A  Leave the game       B  Keep playing"));
             host_exit_drawn=true;
         } else if (host_exit_menu == 3) {
-            ImGui::TextUnformatted("Saida pendente");
-            ImGui::TextWrapped("Conclua o salvamento ou a operacao em andamento.");
-            ImGui::TextUnformatted("Menu + View  Cancelar saida");
+            ImGui::TextUnformatted(HostText("Esperando o jogo terminar de salvar", "Esperando a que el juego termine de guardar", "Waiting for the game to finish saving"));
+            ImGui::TextWrapped("%s", HostText("A saída acontece assim que o salvamento terminar.", "Se saldrá en cuanto termine el guardado.", "The game closes as soon as the save is done."));
+            ImGui::TextUnformatted(HostText("Menu + View  Cancelar a saída", "Menu + View  Cancelar la salida", "Menu + View  Cancel"));
             if (HostExitDiscardOffered()) {
                 ImGui::Spacing();
-                ImGui::TextWrapped("O jogo nao concluiu o salvamento. Sair agora descarta so esta gravacao; "
-                                   "o ultimo salvamento completo e mantido.");
-                ImGui::TextUnformatted("Y  Sair mesmo assim");
+                ImGui::TextWrapped("%s", HostText(
+                    "O jogo não terminou de salvar. Sair agora descarta só esta gravação; o último save completo fica.",
+                    "El juego no terminó de guardar. Salir ahora descarta solo este guardado; se conserva el último completo.",
+                    "The game did not finish saving. Leaving now discards only this save; the last complete one is kept."));
+                ImGui::TextUnformatted(HostText("Y  Sair mesmo assim", "Y  Salir de todos modos", "Y  Leave anyway"));
             }
         } else {
-            ImGui::TextUnformatted("Encerrando jogo...");
-            ImGui::TextWrapped("Aguarde a liberacao dos recursos.");
+            ImGui::TextUnformatted(HostText("Fechando o jogo...", "Cerrando el juego...", "Closing the game..."));
+            ImGui::TextWrapped("%s", HostText("Isso leva alguns segundos.", "Tarda unos segundos.", "This takes a few seconds."));
         }
         ImGui::End();
         ImGui::PopStyleVar(2);
