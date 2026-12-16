@@ -30,3 +30,6 @@ run sema
     src/{runtime_savedata,runtime_content,runtime_services,runtime_rtc,runtime_time,compat_win,cpu_check,isa_emulate,isa_rewrite,probe}.c \
     xbox/platform/runtime_compat.c -o "$out/loader-boot.exe" -lbcrypt -lpthread -lws2_32 -lpsapi
 run loader-boot
+"${cc[@]}" "${full[@]}" -I. tests/test_trophy_bridge.c src/compat_win.c xbox/platform/runtime_compat.c \
+    -o "$out/trophy-bridge.exe" -lbcrypt -lpthread -lws2_32
+run trophy-bridge

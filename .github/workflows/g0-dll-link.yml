@@ -91,6 +91,7 @@ jobs:
           Invoke-Test gow3-session-cycle-test
           Invoke-Test gow3-save-transactions-test
           Invoke-Test gow3-sema-embedded-test
+          Invoke-Test gow3-trophy-bridge-test
           Invoke-Test gow3-loader-boot-test
           if (!(Invoke-Build gow3_uwp)) { exit 1 }
           $dll = Get-Item xbox/.local/g0-link/uaibrain_gow3_embedded.dll

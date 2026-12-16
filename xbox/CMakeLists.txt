@@ -99,6 +99,9 @@ if(GOW3_EMBEDDED_HOST)
             platform/runtime_compat.c)
   target_compile_options(gow3-loader-boot-test PRIVATE /GS- /clang:-fno-jump-tables)
   target_link_libraries(gow3-loader-boot-test PRIVATE ws2_32)
+  gow3_embedded_test(gow3-trophy-bridge-test DEFINITIONS GOW3_UWP
+    SOURCES "${GOW3_ROOT}/tests/test_trophy_bridge.c" "${S}/compat_win.c" platform/runtime_compat.c)
+  target_link_libraries(gow3-trophy-bridge-test PRIVATE ws2_32)
   add_executable(gow3-sema-embedded-test EXCLUDE_FROM_ALL
     "${GOW3_ROOT}/tests/test_sema_embedded_win.c" "${GOW3_ROOT}/src/runtime_sema.c")
   target_include_directories(gow3-sema-embedded-test PRIVATE "${GOW3_ROOT}/src" platform platform/compat "${GOW3_PTHREAD}/include")
