@@ -627,6 +627,27 @@ static int sfo_value(const char *path, const char *key, char *text, size_t text_
     }
     return 0;
 }
+#ifdef GOW3_EMBEDDED_HOST
+extern int spartanportgpu_set_loading_art(const unsigned char *data, size_t size);
+/* The wide picture of the player's own copy, behind the opening screen. Optional: a copy without it
+ * opens on the plain one. */
+static void offer_loading_art(const char *root) {
+    static const char *const names[]={"sce_sys/pic1.png","sce_sys/pic0.png","../Sc0/pic1.png","Sc0/pic1.png"};
+    for (size_t i=0;i<sizeof(names)/sizeof(names[0]);++i) {
+        char path[4096];
+        if (snprintf(path,sizeof(path),"%s/%s",root,names[i])>=(int)sizeof(path)) continue;
+        FILE *f=fopen(path,"rb");
+        if (!f) continue;
+        enum { LIMIT = 16<<20 };
+        unsigned char *data=malloc(LIMIT);
+        size_t n=data ? fread(data,1,LIMIT,f) : 0;
+        fclose(f);
+        int shown=n>0 && n<LIMIT && spartanportgpu_set_loading_art(data,n);
+        free(data);
+        if (shown) { printf("Embedded: opening picture %s\n",names[i]); return; }
+    }
+}
+#endif
 static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t bytes) {
     for (uint64_t i = 0; i < count; ++i)
         if (address >= segments[i].address && bytes <= segments[i].size &&
@@ -1338,6 +1359,9 @@ int main(int argc, char **argv) {
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
         SpartanGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
+#ifdef GOW3_EMBEDDED_HOST
+        offer_loading_art(app0 ? app0 : ".");
+#endif
         if (spartanportgpu_init(&gpu)) fail("GPU initialization failed");
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,spartanportgpu_symbol_count());
     }

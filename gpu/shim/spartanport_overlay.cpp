@@ -13,6 +13,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef GOW3_EMBEDDED_HOST
+#include <filesystem>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <mutex>
 #include <vector>
 
@@ -104,6 +114,11 @@ std::atomic<u32> loading_done{0}, loading_total{0};
 #ifdef GOW3_EMBEDDED_HOST
 std::atomic<bool> starting{false};
 std::atomic<int> loading_skip{0}; // 0 not offered, 1 offered, 2 asked for
+// SetLoadingArt's picture: pixels until the present thread makes them a texture (imgui_mutex). Art: it is
+// on the GPU, or waiting to be, so frames are still drawn until it has been freed.
+SpartanPng::Image art_picture;
+ImTextureData* art_texture = nullptr;
+std::atomic<bool> art_held{false};
 #endif
 std::atomic<u32> background_done{0}, background_total{0};
 // A short message in a corner (saved screenshot), shown until notice_until.
@@ -864,7 +879,8 @@ void ChoiceBox() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%s", choice_title.c_str());
+    const bool hosted = host_owns_menu.load(std::memory_order_acquire); // the host's colours
+    ImGui::TextColored(hosted ? ImVec4(0.705f, 0.718f, 0.733f, 1.0f) : ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%s", choice_title.c_str());
     ImGui::Separator();
     // Save pictures are 228x128; rows without one keep the text aligned when others have one.
     const bool pictures = std::any_of(choice_textures.begin(), choice_textures.end(),
@@ -883,7 +899,7 @@ void ChoiceBox() {
             ImGui::SameLine();
         }
         if (selected) {
-            ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.55f, 1.0f), "> %s", choice_items[i].c_str());
+            ImGui::TextColored(hosted ? ImVec4(0.961f, 0.961f, 0.969f, 1.0f) : ImVec4(1.0f, 0.9f, 0.55f, 1.0f), "> %s", choice_items[i].c_str());
         } else {
             ImGui::Text("  %s", choice_items[i].c_str());
         }
@@ -894,7 +910,7 @@ void ChoiceBox() {
                 const float pad = 3.0f * base_scale;
                 ImGui::GetWindowDrawList()->AddRect(ImVec2(min.x - pad, min.y - pad),
                                                     ImVec2(max.x + pad, max.y + pad),
-                                                    IM_COL32(255, 230, 140, 255), 0.0f, 0,
+                                                    hosted ? IM_COL32(245, 245, 247, 255) : IM_COL32(255, 230, 140, 255), hosted ? 8.0f * base_scale : 0.0f, 0,
                                                     2.0f * base_scale);
             }
             ImGui::SetScrollHereY();
@@ -912,6 +928,67 @@ void ChoiceBox() {
 
 #ifdef GOW3_EMBEDDED_HOST
 s64 NowMs();
+// The host's look: its typeface, colours and measures (1280x720 units), drawn without windows.
+ImFont *host_title_font = nullptr, *host_text_font = nullptr;
+namespace HostUi {
+constexpr u32 Canvas = IM_COL32(8, 9, 11, 255), Text = IM_COL32(245, 245, 247, 255),
+              Secondary = IM_COL32(146, 149, 154, 255), Hint = IM_COL32(180, 183, 187, 255),
+              Warning = IM_COL32(240, 194, 122, 255);
+u32 Faded(u32 color, float alpha) {
+    const u32 a = (color >> IM_COL32_A_SHIFT) & 0xFFu;
+    return (color & ~IM_COL32_A_MASK) | (u32(float(a) * std::clamp(alpha, 0.0f, 1.0f) + 0.5f) << IM_COL32_A_SHIFT);
+}
+/// A 1280x720 page centred on the screen.
+struct Page {
+    ImDrawList* draw;
+    ImVec2 size, origin;
+    float unit, alpha = 1.0f;
+    Page() : draw(ImGui::GetForegroundDrawList()), size(ImGui::GetIO().DisplaySize) {
+        unit = std::min(size.x / 1280.0f, size.y / 720.0f);
+        origin = ImVec2((size.x - 1280.0f * unit) * 0.5f, (size.y - 720.0f * unit) * 0.5f);
+    }
+    ImVec2 At(float x, float y) const { return ImVec2(origin.x + x * unit, origin.y + y * unit); }
+    ImFont* Font(bool title) const {
+        ImFont* font = title ? host_title_font : host_text_font;
+        return font ? font : ImGui::GetFont();
+    }
+    void Box(float x, float y, float w, float h, float radius, u32 color) const {
+        draw->AddRectFilled(At(x, y), At(x + w, y + h), Faded(color, alpha), radius * unit);
+    }
+    float Width(const char* text, float height, bool title = false) const {
+        return Font(title)->CalcTextSizeA(height * unit, FLT_MAX, 0.0f, text).x / unit;
+    }
+    /// Returns the height it took; wraps at `width`.
+    float Write(const char* text, float x, float y, float height, u32 color, float width = 0.0f, bool title = false) const {
+        const float wrap = width > 0.0f ? width * unit : 0.0f;
+        draw->AddText(Font(title), height * unit, At(x, y), Faded(color, alpha), text, nullptr, wrap);
+        return Font(title)->CalcTextSizeA(height * unit, FLT_MAX, wrap, text).y / unit;
+    }
+    void Card(float x, float y, float w, float h) const {
+        Box(x, y, w, h, 24, IM_COL32(17, 19, 21, 245));
+        draw->AddRect(At(x, y), At(x + w, y + h), Faded(IM_COL32(255, 255, 255, 26), alpha), 24 * unit, 0, std::max(1.0f, unit));
+    }
+    /// A button and what it does, as on the app's pages; returns where the next one starts.
+    float Prompt(const char* key, const char* label, float x, float y, u32 color, bool primary) const {
+        const float badge = std::max(26.0f, Width(key, 13) + 16), text = Width(label, 16), w = 18 + text + 12 + badge + 12;
+        Box(x, y, w, 46, 23, primary ? Text : IM_COL32(28, 31, 35, 255));
+        Write(label, x + 18, y + 13, 16, primary ? Canvas : Text);
+        Box(x + 18 + text + 12, y + 10, badge, 26, 13, IM_COL32(28, 31, 35, 255));
+        if (!primary)
+            draw->AddRect(At(x + 18 + text + 12, y + 10), At(x + 18 + text + 12 + badge, y + 36),
+                          Faded(IM_COL32(255, 255, 255, 60), alpha), 13 * unit, 0, std::max(1.0f, unit));
+        Write(key, x + 18 + text + 12 + (badge - Width(key, 13)) * 0.5f, y + 15, 13, color);
+        return x + w + 12;
+    }
+};
+constexpr u32 ButtonA = IM_COL32(124, 205, 79, 255), ButtonB = IM_COL32(241, 107, 95, 255), ButtonY = IM_COL32(245, 215, 110, 255);
+/// From 0 to 1 since `since`, quick at first.
+float Ease(s64 since, float ms) {
+    const float way = std::clamp(float(NowMs() - since) / ms, 0.0f, 1.0f);
+    return 1.0f - (1.0f - way) * (1.0f - way);
+}
+} // namespace HostUi
+
 /// The host's hexagon: a bright stretch crawling round a dim track, one lap in 1.8 s.
 void Hexagon(ImDrawList* draw, ImVec2 center, float radius) {
     constexpr float pi = 3.14159265f;
@@ -939,47 +1016,107 @@ void Hexagon(ImDrawList* draw, ImVec2 center, float radius) {
     }
 }
 
-/// What the host shows while its library is gone and the game has drawn nothing yet.
+/// What the host shows while its library is gone and the game has drawn nothing yet: it takes over from
+/// the host's own opening card, with the indicator in the same corner.
 void HostedLoadingScreen() {
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const ImVec2 size = viewport->WorkSize, at = viewport->WorkPos;
-    ImGui::SetNextWindowPos(at, ImGuiCond_Always);
-    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::Begin("##arara_loading", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    const auto centered = [&](const char* text, float y, float scale, bool dim) {
-        ImGui::SetWindowFontScale(scale);
-        ImGui::SetCursorPos(ImVec2(std::max(0.0f, (size.x - ImGui::CalcTextSize(text).x) * 0.5f), y));
-        if (dim) ImGui::TextDisabled("%s", text);
-        else ImGui::TextUnformatted(text);
-        ImGui::SetWindowFontScale(1.0f);
-    };
-    const u32 done = loading_done, total = loading ? loading_total.load() : 0;
-    Hexagon(ImGui::GetWindowDrawList(), ImVec2(at.x + size.x * 0.5f, at.y + size.y * 0.42f), size.y * 0.055f);
-    centered("God of War III Remastered", size.y * 0.24f, 2.0f, false);
-    const char* label = !loading ? HostText("Abrindo o jogo...", "Abriendo el juego...", "Opening the game...")
-                        : !loading_label.empty() ? loading_label.c_str()
-                        : total ? HostText("Carregando os efeitos do jogo...", "Cargando los efectos del juego...", "Loading the game's effects...")
-                                : HostText("Preparando os gráficos...", "Preparando los gráficos...", "Preparing graphics...");
-    centered(label, size.y * 0.53f, 1.5f, false);
-    if (total) {
-        char count[64];
-        std::snprintf(count, sizeof(count), "%u%%", u32(u64(std::min(done, total)) * 100 / total));
-        ImGui::SetCursorPos(ImVec2(size.x * 0.34f, size.y * 0.60f));
-        ImGui::ProgressBar(float(std::min(done, total)) / float(total), ImVec2(size.x * 0.32f, 8.0f * base_scale), "");
-        centered(count, size.y * 0.62f, 1.2f, true);
+    using namespace HostUi;
+    static s64 since = 0, last = 0;
+    if (NowMs() - last > 1000) since = NowMs();
+    last = NowMs();
+    Page page;
+    ImDrawList* draw = page.draw;
+    draw->AddRectFilledMultiColor(ImVec2(0, 0), page.size, IM_COL32(21, 23, 28, 255), IM_COL32(21, 23, 28, 255),
+                                  IM_COL32(16, 17, 20, 255), IM_COL32(16, 17, 20, 255));
+    page.alpha = Ease(since, 420.0f);
+    if (art_texture) {
+        // Filling the screen, cut on its longer side, and dark where the words are.
+        const float w = float(art_texture->Width), h = float(art_texture->Height);
+        const float fit = std::max(page.size.x / w, page.size.y / h);
+        const float u = page.size.x / (w * fit), v = page.size.y / (h * fit);
+        draw->AddImage(art_texture->GetTexRef(), ImVec2(0, 0), page.size, ImVec2((1 - u) * 0.5f, (1 - v) * 0.5f),
+                       ImVec2((1 + u) * 0.5f, (1 + v) * 0.5f), Faded(IM_COL32(190, 190, 194, 255), page.alpha));
+        const u32 dark = IM_COL32(8, 9, 11, 225), clear = IM_COL32(8, 9, 11, 0);
+        draw->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(page.size.x * 0.72f, page.size.y), dark, clear, clear, dark);
+        draw->AddRectFilledMultiColor(ImVec2(0, page.size.y * 0.5f), page.size, clear, clear, dark, dark);
     }
-    centered(loading_skip == 1 ? HostText("B  Pular e jogar agora", "B  Omitir y jugar ahora", "B  Skip and play now")
-             : loading_skip == 2 ? HostText("Pulando...", "Omitiendo...", "Skipping...")
-                                 : HostText("A primeira vez demora mais. A tela pode ficar assim por alguns minutos.",
-                                            "La primera vez tarda más. La pantalla puede quedar así unos minutos.",
-                                            "The first time takes longer. The screen can stay like this for a few minutes."),
-             size.y * 0.70f, 1.2f, true);
-    ImGui::End();
-    ImGui::PopStyleVar();
+    const u32 done = loading_done, total = loading ? loading_total.load() : 0;
+    const char* label = !loading ? HostText("Abrindo o jogo", "Abriendo el juego", "Opening the game")
+                        : !loading_label.empty() ? loading_label.c_str()
+                        : total ? HostText("Carregando os efeitos do jogo", "Cargando los efectos del juego", "Loading the game's effects")
+                                : HostText("Preparando os gráficos", "Preparando los gráficos", "Preparing graphics");
+    page.Box(64, 278, 8, 8, 4, Text);
+    page.Write(HostText("SANTA MONICA STUDIO", "SANTA MONICA STUDIO", "SANTA MONICA STUDIO"), 82, 274, 13, Text, 0, true);
+    page.Write("God of War III", 64, 298, 64, Text, 0, true);
+    page.Write("Remastered", 66, 376, 26, Secondary);
+    page.Write(label, 64, 566, 20, Text);
+    const float across = 560.0f;
+    if (total) {
+        // Never back: the engine counts again for each stage.
+        const float part = float(std::min(done, total)) / float(total);
+        char count[16];
+        std::snprintf(count, sizeof(count), "%u%%", u32(u64(std::min(done, total)) * 100 / total));
+        page.Write(count, 64 + across - page.Width(count, 20), 566, 20, Hint);
+        page.Box(64, 602, across, 4, 2, IM_COL32(255, 255, 255, 30));
+        if (part > 0.0f) page.Box(64, 602, std::max(4.0f, across * part), 4, 2, Text);
+    }
+    if (loading_skip == 1)
+        page.Prompt("B", HostText("Pular e jogar agora", "Omitir y jugar ahora", "Skip and play now"), 64, 624, ButtonB, false);
+    else
+        page.Write(loading_skip == 2 ? HostText("Pulando…", "Omitiendo…", "Skipping…")
+                                     : HostText("A primeira vez demora mais e pode levar alguns minutos.",
+                                                "La primera vez tarda más y puede llevar unos minutos.",
+                                                "The first time takes longer, up to a few minutes."),
+                   64, 624, 16, Secondary);
+    Hexagon(draw, ImVec2(page.size.x - 49.0f * page.unit, page.size.y - 49.0f * page.unit), 21.0f * page.unit);
+}
+
+/// The way out, over the game: a question, a save that is not done yet, or the closing.
+void HostExitScreen(int state) {
+    using namespace HostUi;
+    static int shown_state = 0;
+    static s64 since = 0, last = 0;
+    if (shown_state != state || NowMs() - last > 500) {
+        // From the question to the closing the card stays where it is.
+        if (!(shown_state == 1 && state == 2 && NowMs() - last <= 500)) since = NowMs();
+        shown_state = state;
+    }
+    last = NowMs();
+    Page page;
+    page.alpha = Ease(since, 180.0f);
+    if (state == 3) {
+        // The game goes on saving: a notice in the app's corner, not a wall.
+        const bool offer = HostExitDiscardOffered();
+        const float x = 1280 - 24 - 440, h = offer ? 236.0f : 132.0f;
+        page.Card(x, 24, 440, h);
+        Hexagon(page.draw, page.At(x + 40, 62), 13.0f * page.unit);
+        page.Write(HostText("Esperando o jogo salvar", "Esperando a que el juego guarde", "Waiting for the game to save"), x + 68, 42, 18, Text);
+        page.Write(HostText("A saída acontece assim que terminar.", "Se saldrá en cuanto termine.", "It closes as soon as that is done."), x + 68, 68, 15, Secondary);
+        page.Write(HostText("Menu + View para cancelar", "Menu + View para cancelar", "Menu + View to cancel"), x + 68, 104, 15, Hint);
+        if (offer) {
+            page.Write(HostText("Está demorando. Se sair agora, só esta gravação se perde; o último save completo fica.",
+                                "Está tardando. Si sales ahora, solo se pierde este guardado; se conserva el último completo.",
+                                "This is taking long. Leaving now loses only this save; the last complete one is kept."),
+                       x + 24, 142, 15, Warning, 392);
+            page.Prompt("Y", HostText("Sair mesmo assim", "Salir de todos modos", "Leave anyway"), x + 24, 202, ButtonY, false);
+        }
+        return;
+    }
+    page.draw->AddRectFilled(ImVec2(0, 0), page.size, Faded(IM_COL32(8, 9, 11, 184), page.alpha));
+    // It settles into place as it appears.
+    const float x = 360, w = 560, y = 246 + 14 * (1.0f - page.alpha), h = state == 1 ? 228.0f : 176.0f;
+    page.Card(x, y, w, h);
+    if (state == 1) {
+        page.Write("GOD OF WAR III", x + 36, y + 32, 13, Secondary, 0, true);
+        page.Write(HostText("Voltar para a biblioteca?", "¿Volver a la biblioteca?", "Back to the library?"), x + 36, y + 54, 30, Text, 0, true);
+        page.Write(HostText("O progresso que você não salvou será perdido.", "Se perderá el progreso que no hayas guardado.",
+                            "Progress you have not saved will be lost."), x + 36, y + 100, 17, Hint, w - 72);
+        const float next = page.Prompt("A", HostText("Sair do jogo", "Salir del juego", "Leave the game"), x + 36, y + 150, ButtonA, true);
+        page.Prompt("B", HostText("Continuar jogando", "Seguir jugando", "Keep playing"), next, y + 150, ButtonB, false);
+    } else {
+        Hexagon(page.draw, page.At(x + 62, y + 78), 19.0f * page.unit);
+        page.Write(HostText("Fechando o jogo", "Cerrando el juego", "Closing the game"), x + 108, y + 48, 26, Text, 0, true);
+        page.Write(HostText("Isso leva alguns segundos.", "Tarda unos segundos.", "This takes a few seconds."), x + 108, y + 86, 17, Hint);
+    }
 }
 #endif
 
@@ -1165,10 +1302,38 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     style.GrabRounding = 4.0f;
     style.Colors[ImGuiCol_WindowBg].w = 0.92f;
 
+#ifdef GOW3_EMBEDDED_HOST
+    host_title_font = host_text_font = nullptr;
+    if (host_owns_menu.load(std::memory_order_acquire)) {
+        // The host's typeface, from its package. The first font added is also the one of the save list.
+        wchar_t module[MAX_PATH]{};
+        const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+        if (length && length < MAX_PATH) {
+            const auto fonts = std::filesystem::path{module}.parent_path() / L"Assets" / L"Fonts";
+            const auto add = [&](const wchar_t* name) -> ImFont* {
+                std::error_code ec;
+                const auto file = fonts / name;
+                return std::filesystem::is_regular_file(file, ec) ? io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char*>(file.u8string().c_str()), 18.0f)
+                                                                  : nullptr;
+            };
+            host_text_font = add(L"Inter-Medium.ttf");
+            host_title_font = add(L"Inter-SemiBold.ttf");
+        }
+        style.WindowRounding = 18.0f;
+        style.FrameRounding = 10.0f;
+        style.Colors[ImGuiCol_WindowBg] = ImVec4(0.067f, 0.075f, 0.082f, 0.96f);
+        style.Colors[ImGuiCol_Border] = ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
+        style.Colors[ImGuiCol_Text] = ImVec4(0.961f, 0.961f, 0.969f, 1.0f);
+        style.Colors[ImGuiCol_TextDisabled] = ImVec4(0.573f, 0.584f, 0.604f, 1.0f);
+    }
+    if (!host_text_font) // Its glyphs, if the package has none.
+#endif
+    {
     ImFontConfig font_config;
     font_config.FontDataOwnedByAtlas = false;
     io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(spartanport_font_ttf),
                                    int(spartanport_font_ttf_end - spartanport_font_ttf), 18.0f, &font_config);
+    }
 
     const vk::Instance vk_instance = instance.GetInstance();
     struct LoaderContext {VkInstance instance;VkDevice device;};
@@ -1239,6 +1404,7 @@ void ShutdownQuiescent() {
         for (auto* texture : choice_retired) if(texture) {
             ImGui::UnregisterUserTexture(texture); IM_DELETE(texture);
         }
+        if (art_texture) { ImGui::UnregisterUserTexture(art_texture); IM_DELETE(art_texture); }
         ImGui::DestroyContext(overlay_context);
         overlay_context=nullptr;
     }
@@ -1248,6 +1414,8 @@ void ShutdownQuiescent() {
     text_entry_active=false; text_entry_prompt.clear(); text_entry_text.clear();
     loading=false; loading_label.clear(); loading_done=loading_total=0;
     starting=false; loading_skip=0;
+    art_texture=nullptr; art_picture={}; art_held=false;
+    host_title_font=host_text_font=nullptr;
     background_done=background_total=0;
     {
         std::scoped_lock notice_lock{notice_mutex};
@@ -1527,6 +1695,14 @@ void SetStarting(bool active) {
     if (starting.exchange(active) && !active) std::puts("Embedded: first game frame presented");
 }
 bool Starting() { return starting; }
+bool SetLoadingArt(const unsigned char* data, size_t size) {
+    SpartanPng::Image picture;
+    if (!SpartanPng::DecodeRgba(data, size, picture) || picture.width < 640) return false;
+    std::scoped_lock lock{imgui_mutex};
+    art_picture = std::move(picture);
+    art_held = true;
+    return true;
+}
 const char* HostText(const char* pt, const char* es, const char* en) {
     const char* language = std::getenv("SPARTAN_HOST_LANG");
     return language && !std::strcmp(language, "pt") ? pt : language && !std::strcmp(language, "es") ? es : en;
@@ -1543,7 +1719,7 @@ bool Visible() {
     if (host_owns_menu.load(std::memory_order_acquire))
         return initialized && (loading || SpartanSettings::Get().show_fps ||
 #ifdef GOW3_EMBEDDED_HOST
-                               starting ||
+                               starting || art_held ||
 #endif
                                text_entry_active || choice_active || choice_retiring
 #ifdef GOW3_EMBEDDED_HOST
@@ -1618,6 +1794,29 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         base_scale = scale;
     }
 
+#ifdef GOW3_EMBEDDED_HOST
+    if (art_held) {
+        if (loading || starting) {
+            if (!art_picture.rgba.empty()) {
+                art_texture = IM_NEW(ImTextureData)();
+                art_texture->Create(ImTextureFormat_RGBA32, art_picture.width, art_picture.height);
+                std::memcpy(art_texture->GetPixels(), art_picture.rgba.data(), art_picture.rgba.size());
+                ImGui::RegisterUserTexture(art_texture);
+                art_picture = {};
+            }
+        } else if (art_texture) {
+            // The game draws now. Freed the way a closed save list's pictures are.
+            art_texture->WantDestroyNextFrame = true;
+            choice_retired.push_back(art_texture);
+            choice_retiring = true;
+            art_texture = nullptr;
+            art_held = false;
+        } else {
+            art_picture = {}; // It came too late.
+            art_held = false;
+        }
+    }
+#endif
     UpdateChoiceTextures();
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
@@ -1662,42 +1861,8 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         host_exit_menu=0; host_exit_drawn=false;
     }
     if (host_exit_menu != 0) {
-        const auto* viewport=ImGui::GetMainViewport();
-        const bool deferred=host_exit_menu==3;
-        ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x*0.5f,
-                                      viewport->WorkPos.y + viewport->WorkSize.y*(deferred ? 0.94f : 0.5f)),
-                                ImGuiCond_Always, ImVec2(0.5f,deferred ? 1.0f : 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(std::min(620.0f*base_scale, viewport->WorkSize.x*0.9f),0));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding,18.0f*base_scale);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(24*base_scale,24*base_scale));
-        ImGui::Begin("##arara_exit",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoInputs|
-                      ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_AlwaysAutoResize);
-        ImGui::TextUnformatted("Arara");
-        ImGui::Separator();
-        if (host_exit_menu == 1) {
-            ImGui::TextUnformatted(HostText("Voltar para a biblioteca?", "¿Volver a la biblioteca?", "Back to the library?"));
-            ImGui::TextWrapped("%s", HostText("O progresso que você não salvou será perdido.", "Se perderá el progreso que no hayas guardado.", "Progress you have not saved will be lost."));
-            ImGui::Spacing();
-            ImGui::TextUnformatted(HostText("A  Sair do jogo       B  Continuar jogando", "A  Salir del juego       B  Seguir jugando", "A  Leave the game       B  Keep playing"));
-            host_exit_drawn=true;
-        } else if (host_exit_menu == 3) {
-            ImGui::TextUnformatted(HostText("Esperando o jogo terminar de salvar", "Esperando a que el juego termine de guardar", "Waiting for the game to finish saving"));
-            ImGui::TextWrapped("%s", HostText("A saída acontece assim que o salvamento terminar.", "Se saldrá en cuanto termine el guardado.", "The game closes as soon as the save is done."));
-            ImGui::TextUnformatted(HostText("Menu + View  Cancelar a saída", "Menu + View  Cancelar la salida", "Menu + View  Cancel"));
-            if (HostExitDiscardOffered()) {
-                ImGui::Spacing();
-                ImGui::TextWrapped("%s", HostText(
-                    "O jogo não terminou de salvar. Sair agora descarta só esta gravação; o último save completo fica.",
-                    "El juego no terminó de guardar. Salir ahora descarta solo este guardado; se conserva el último completo.",
-                    "The game did not finish saving. Leaving now discards only this save; the last complete one is kept."));
-                ImGui::TextUnformatted(HostText("Y  Sair mesmo assim", "Y  Salir de todos modos", "Y  Leave anyway"));
-            }
-        } else {
-            ImGui::TextUnformatted(HostText("Fechando o jogo...", "Cerrando el juego...", "Closing the game..."));
-            ImGui::TextWrapped("%s", HostText("Isso leva alguns segundos.", "Tarda unos segundos.", "This takes a few seconds."));
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
+        HostExitScreen(host_exit_menu);
+        if (host_exit_menu == 1) host_exit_drawn=true;
     }
 #endif
     if (text_entry_active && 

@@ -50,6 +50,8 @@ void SetLoadingLabel(const std::string& label);
 /// The same screen from the renderer's creation until the game's first picture, so the player never
 /// looks at a black window. Cleared by the first presented game frame.
 void SetStarting(bool active);
+// The wide picture of the player's own copy, behind the opening screen. False when it is not a PNG.
+bool SetLoadingArt(const unsigned char* data, size_t size);
 bool Starting();
 /// One of three texts by the host's language (SPARTAN_HOST_LANG: pt, es, anything else English).
 const char* HostText(const char* pt, const char* es, const char* en);
