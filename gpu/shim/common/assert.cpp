@@ -7,10 +7,16 @@
 #ifdef GOW3_UWP
 #include <windows.h>
 #endif
+#ifdef GOW3_EMBEDDED_HOST
+extern "C" __attribute__((noreturn)) void runtime_host_terminal(int status);
+#endif
 
 void assert_fail_impl() {
     std::fflush(stdout);
     std::fputs("STOP: GPU library assertion failed (see GPU log above)\n", stderr);
+#ifdef GOW3_EMBEDDED_HOST
+    runtime_host_terminal(23); // The host starts the app again in its library, instead of it vanishing.
+#endif
 #ifdef GOW3_UWP
     std::fflush(stderr);
     TerminateProcess(GetCurrentProcess(),23);

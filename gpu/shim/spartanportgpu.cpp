@@ -465,6 +465,7 @@ extern "C" int spartanportgpu_release_renderer_quiescent(void) {
         // destroyed. Detach the runtime pointer without reinstalling hooks.
         Core::Memory::Instance()->ClearRasterizerQuiescent();
         presenter.reset();
+        std::puts("Embedded: renderer release, presenter and device gone");
         liverpool.reset();
         Libraries::GnmDriver::ClearSubmissionStateQuiescent();
         g_renderer_released=true;

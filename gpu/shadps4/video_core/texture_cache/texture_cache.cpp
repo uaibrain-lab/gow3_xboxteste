@@ -98,7 +98,14 @@ TextureCache::~TextureCache() {
     if (deferred_readbacks) {
         scheduler.Finish();
         std::scoped_lock lock{readback_mutex};
+#ifdef GOW3_EMBEDDED_HOST
+        // The guest is gone and the pager has stopped: nobody reads this memory any more, and
+        // writing to a page that was swapped out could no longer bring it back.
+        pending_readbacks.Retire([](u64) { return true; },
+            [this](auto& entry) { runtime.GetStagingPool().FreeDeferred(entry.payload); });
+#else
         RetireReadbacks();
+#endif
     }
 }
 

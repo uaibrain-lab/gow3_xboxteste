@@ -592,15 +592,21 @@ Presenter::~Presenter() {
     draw_scheduler.Finish();
     present_scheduler.Finish();
     flip_scheduler.Finish();
-    Check(draw_scheduler.CommandBuffer().reset());
-    Check(present_scheduler.CommandBuffer().reset());
-    Check(flip_scheduler.CommandBuffer().reset());
 #ifdef GOW3_EMBEDDED_HOST
     // Last submit is finished. Do not keep callbacks referring to the
     // rasterizer, which is destroyed before the scheduler members.
     draw_scheduler.SetSubmitCallback({});
     runtime.SetImageAccessHook(nullptr,nullptr);
+    // Its parts call Finish() as they go, which ends and submits the open command buffer. After the
+    // resets below there is none: Dozen closes the list on reset, closing it again fails, and that
+    // failed check used to end the whole process on every exit from the game.
+    std::puts("Embedded: renderer release, rasterizer");
+    rasterizer.reset();
+    std::puts("Embedded: renderer release, command buffers and frames");
 #endif
+    Check(draw_scheduler.CommandBuffer().reset());
+    Check(present_scheduler.CommandBuffer().reset());
+    Check(flip_scheduler.CommandBuffer().reset());
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
