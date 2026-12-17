@@ -1086,7 +1086,7 @@ void HostExitScreen(int state) {
     if (state == 3) {
         // The game goes on saving: a notice in the app's corner, not a wall.
         const bool offer = HostExitDiscardOffered();
-        const float x = 1280 - 24 - 440, h = offer ? 236.0f : 132.0f;
+        const float x = 1280 - 24 - 440, h = offer ? 270.0f : 132.0f;
         page.Card(x, 24, 440, h);
         Hexagon(page.draw, page.At(x + 40, 62), 13.0f * page.unit);
         page.Write(HostText("Esperando o jogo salvar", "Esperando a que el juego guarde", "Waiting for the game to save"), x + 68, 42, 18, Text);
@@ -1202,6 +1202,27 @@ bool NoticeActive() {
     return notice_until.load(std::memory_order_relaxed) > NowMs();
 }
 
+#ifdef GOW3_EMBEDDED_HOST
+/// The app's notice: the same place, width and look as in its other engines.
+void Notice() {
+    std::string text;
+    {
+        std::scoped_lock lock{notice_mutex};
+        text = notice_text;
+    }
+    const HostUi::Page page;
+    constexpr float Width = 380.0f, Pad = 18.0f, Height = 18.0f;
+    const float unit = page.unit, wrap = (Width - 2 * Pad) * unit;
+    const ImVec2 size = page.Font(false)->CalcTextSizeA(Height * unit, FLT_MAX, wrap, text.c_str());
+    const ImVec2 at(page.size.x - (24.0f + Width) * unit, 24.0f * unit);
+    const ImVec2 end(at.x + Width * unit, at.y + size.y + 2 * Pad * unit);
+    page.draw->AddRectFilled(at, end, IM_COL32(17, 19, 21, 240));
+    page.draw->AddRect(at, end, IM_COL32(255, 255, 255, 31), 0.0f, 0, std::max(1.0f, unit));
+    page.draw->AddRectFilled(at, ImVec2(at.x + 4.0f * unit, end.y), HostUi::Text);
+    page.draw->AddText(page.Font(false), Height * unit, ImVec2(at.x + Pad * unit, at.y + Pad * unit), HostUi::Text,
+                       text.c_str(), nullptr, wrap);
+}
+#else
 void Notice() {
     std::string text;
     {
@@ -1221,6 +1242,7 @@ void Notice() {
     ImGui::TextUnformatted(text.c_str());
     ImGui::End();
 }
+#endif
 
 } // namespace
 
